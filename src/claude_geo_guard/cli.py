@@ -80,16 +80,20 @@ def show_logs(args):
         "--user",
         "--unit=claude-geo-guard.service",
         f"--lines={args.lines}",
-        "--output=json" if args.json else "--output=short-iso",
+        "--output=json",
     ]
     if args.follow:
         command.append("--follow")
     if args.since:
         command.extend(["--since", args.since])
-    if args.no_pager or args.follow or not sys.stdout.isatty():
+    if args.json and (args.no_pager or args.follow or not sys.stdout.isatty()):
         command.append("--no-pager")
     try:
-        return subprocess.run(command).returncode
+        if args.json:
+            return subprocess.run(command).returncode
+        from .log_timeline import display
+
+        return display(command, args)
     except KeyboardInterrupt:
         return 0
 
@@ -110,7 +114,11 @@ def parser():
     )
     logs.add_argument("--since", metavar="TIME", help="start time, e.g. today or '10 minutes ago'")
     logs.add_argument("--no-pager", action="store_true", help="print directly without a pager")
-    logs.add_argument("--json", action="store_true", help="output journal entries as JSON")
+    formats = logs.add_mutually_exclusive_group()
+    formats.add_argument(
+        "--details", action="store_true", help="show every event field below its timeline entry"
+    )
+    formats.add_argument("--json", action="store_true", help="output journal entries as JSON")
     sub.add_parser("version", help="show the Claude Geo Guard version")
     for name in ("check", "doctor"):
         sub.add_parser(name).add_argument(

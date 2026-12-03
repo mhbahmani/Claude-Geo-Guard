@@ -36,7 +36,7 @@ def test_logs_filters_and_exit_status(monkeypatch):
 
 def test_logs_interrupt_is_success(monkeypatch):
     monkeypatch.setattr(cli.sys, "platform", "linux")
-    monkeypatch.setattr(cli.subprocess, "run", Mock(side_effect=KeyboardInterrupt))
+    monkeypatch.setattr(cli.subprocess, "Popen", Mock(side_effect=KeyboardInterrupt))
     assert cli.main(["logs", "-f"]) == 0
 
 
@@ -50,7 +50,7 @@ def test_invalid_log_count_is_rejected(value, capsys):
 
 def test_logs_missing_journalctl_is_readable(monkeypatch, capsys):
     monkeypatch.setattr(cli.sys, "platform", "linux")
-    monkeypatch.setattr(cli.subprocess, "run", Mock(side_effect=FileNotFoundError("journalctl")))
+    monkeypatch.setattr(cli.subprocess, "Popen", Mock(side_effect=FileNotFoundError("journalctl")))
     assert cli.main(["logs"]) == 2
     assert "journalctl" in capsys.readouterr().err
 

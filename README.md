@@ -37,6 +37,7 @@ Run `claude-geo-guard` without arguments for the command guide. On Linux, inspec
 ```sh
 claude-geo-guard last-stop               # Explain the last recorded closure
 claude-geo-guard logs                    # Latest 100 entries
+claude-geo-guard logs --details          # Timeline with every recorded event field
 claude-geo-guard logs -f                 # Follow live; Ctrl-C exits
 claude-geo-guard logs -n 200 --since today
 claude-geo-guard logs --json --no-pager  # Journal JSON for scripts
