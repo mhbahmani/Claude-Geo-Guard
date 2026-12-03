@@ -211,3 +211,20 @@ def test_interactive_progress_stays_in_terminal(monkeypatch):
     label = launch_progress.MESSAGE.removesuffix("…")
     assert frames[:5] == [label, label + ".  ", label + ".. ", label + "...", label + "   "]
     assert terminal.getvalue().endswith("\n")
+
+
+@pytest.mark.parametrize(
+    "args,terminals",
+    [
+        (["--model", "a", "-p", "hello"], {0, 1, 2}),
+        (["--version"], {0, 1, 2}),
+        ([], {1, 2}),
+        ([], {0}),
+    ],
+)
+def test_noninteractive_launch_keeps_direct_exec(monkeypatch, args, terminals):
+    execute = Mock()
+    monkeypatch.setattr(os, "isatty", terminals.__contains__)
+    monkeypatch.setattr(os, "execve", execute)
+    cl.run_cli("/fake/claude", args, {})
+    execute.assert_called_once_with("/fake/claude", ["/fake/claude", *args], {})

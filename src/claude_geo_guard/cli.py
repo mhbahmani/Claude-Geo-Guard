@@ -367,7 +367,7 @@ def main(argv=None):
                 desktop_launcher.launch(paths, forwarded)
             else:
                 manifest = installer.load_manifest(paths) or {}
-                cli_launcher.launch(paths, forwarded, manifest.get("claude_binary"))
+                return cli_launcher.launch(paths, forwarded, manifest.get("claude_binary"))
         return 0
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         if args.command == "hook":
