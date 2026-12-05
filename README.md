@@ -14,6 +14,33 @@ curl -fsSL https://raw.githubusercontent.com/mhbahmani/Claude-Geo-Guard/master/i
 
 Run without flags for guided setup. Press Enter to accept each value in brackets, including your saved settings on reinstall. Review the plan, then press Enter to install or type `no` to cancel. Use `--yes` for unattended installation or `--dry-run` for a preview. It installs the **latest release** and defaults to **GB**. To pass options, replace the final `sh` with `sh -s -- --country DE` (choose your country), `sh -s -- --skip-desktop` (CLI only), or `sh -s -- --dev` (master).
 
+## Windows (experimental)
+
+On 64-bit Windows with Claude Code already installed:
+
+1. Download the **Windows-installer-x64** ZIP from the **Artifacts** section of a successful GitHub Actions test run. Sign in to GitHub to download the preview.
+2. Extract the ZIP and open **Claude-Geo-Guard-Setup-x64.exe**. The installer includes Python and installs for your Windows account.
+3. Select your allowed country. Confirm the detected Claude Code program or browse to your installed `claude.exe`.
+4. In the Start menu, open **Claude Geo Guard → Open Claude Code**. Use this shortcut each time you want a guarded launch.
+
+Run setup again to change your selection. To remove the guard, use **Settings → Apps → Installed apps**. The preview installer is unsigned.
+
+For command-line use from a checkout on native Windows with Python 3.10+ and the system curl.exe, run
+these commands in PowerShell. Replace the example country and executable path with your own.
+
+```powershell
+py -3 run.py check --country GB --json
+py -3 run.py launch --country GB "C:\Tools\Claude\claude.exe" --version
+```
+
+Each command checks the connection once. The launcher runs the specified executable
+only after a passing check and returns its exit code. Automatic or explicit Windows
+proxy settings block verification. The default country is GB. The checker can also
+read the standard guard configuration from `%LOCALAPPDATA%\claude-geo-guard\config.json`.
+Windows support currently covers manual checks and explicit CLI launches. Hooks,
+ordinary `claude` commands, Desktop shortcuts, and running sessions have no Windows
+guard integration.
+
 ## After installation
 
 - **macOS:** Open `~/Applications/Claude Guard.app` and pin it to the Dock. Opening the original Claude.app bypasses the pre-launch check.
