@@ -25,6 +25,20 @@ def hooks(environment):
     return register_hooks(environment["paths"])
 
 
+@pytest.fixture(params=[[], ["--strict-mcp-config"]], ids=["managed-mcp", "strict-mcp"])
+def stream_args(request):
+    return [
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--setting-sources=user,project,local",
+        *request.param,
+        "--no-session-persistence",
+    ]
+
+
 def test_discovery_recursion_and_explicit(environment):
     paths, bins = environment["paths"], environment["bins"]
     script(paths.bin / "claude", "# CLAUDE_GEO_GUARD_WRAPPER\n")
@@ -93,6 +107,51 @@ def test_launch_argv(environment, hooks, monkeypatch):
     expected = dict(os.environ, TZ="Europe/London")
     expected.pop("TZDIR", None)
     execute.assert_called_once_with(binary, [binary, *args], expected)
+
+
+def test_transient_stream_keeps_hooks(environment, hooks, monkeypatch, stream_args):
+    monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
+    check = Mock(return_value=Verdict(True, "GB", {4: "GB"}))
+    monkeypatch.setattr(cl, "check", check)
+    execute = Mock()
+    monkeypatch.setattr(os, "execve", execute)
+
+    cl.launch(environment["paths"], [*stream_args, "--settings", '{"disableAllHooks":true}'])
+
+    check.assert_called_once_with()
+    binary = str(environment["bins"] / "claude")
+    assert execute.call_args.args[:2] == (binary, [binary, *stream_args, "--settings", "{}"])
+
+
+def test_transient_stream_accepts_reordered_equals_settings(stream_args):
+    args = ['--settings={ "disableAllHooks": true }', *stream_args]
+    assert cl._keep_stream_hooks(args) == ["--settings={}", *stream_args]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        ["--settings", '{"disableAllHooks":true,"model":"sonnet"}'],
+        ["--settings", "{}", "--settings", '{"disableAllHooks":true}'],
+    ],
+)
+def test_other_hookless_settings_still_fail(environment, hooks, monkeypatch, stream_args, settings):
+    monkeypatch.setattr(os, "execve", Mock())
+    with pytest.raises(ValueError, match="sets disableAllHooks"):
+        cl.launch(environment["paths"], [*stream_args, *settings])
+    os.execve.assert_not_called()
+
+
+def test_persistent_stream_settings_stay_unchanged(stream_args):
+    args = [*stream_args[:-1], "--settings", '{"disableAllHooks":true}']
+    assert cl._keep_stream_hooks(args) == args
+
+
+def test_transient_stream_still_requires_guard_hooks(environment, monkeypatch, stream_args):
+    monkeypatch.setattr(os, "execve", Mock())
+    with pytest.raises(ValueError, match="hooks are missing"):
+        cl.launch(environment["paths"], [*stream_args, "--settings", '{"disableAllHooks":true}'])
+    os.execve.assert_not_called()
 
 
 def test_deny_never_executes(environment, hooks, monkeypatch):
