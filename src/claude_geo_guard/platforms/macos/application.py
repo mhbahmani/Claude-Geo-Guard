@@ -12,6 +12,7 @@ import tempfile
 from ... import config
 from ...checker import check
 from ...launch_progress import verifying
+from ...storage import atomic_write, json_bytes, lock
 from ...timezone import launch_environment, launch_timezone_label
 from . import dialogs, service
 
@@ -40,19 +41,25 @@ def identify(path):
     exe = (path / "Contents/MacOS" / name).resolve(strict=True)
     if not exe.is_relative_to(path) or not exe.is_file() or not os.access(exe, os.X_OK):
         raise ValueError("invalid Claude executable")
-    subprocess.run(
-        [
-            "/usr/bin/codesign",
-            "--verify",
-            "--strict",
-            "-R",
-            f'=anchor apple generic and identifier "{IDENTIFIER}" and certificate leaf[subject.OU] = "Q6L2SF6YDW"',
-            str(path),
-        ],
-        check=True,
-        capture_output=True,
-        timeout=30,
-    )
+    try:
+        subprocess.run(
+            [
+                "/usr/bin/codesign",
+                "--verify",
+                "--strict",
+                "-R",
+                f'=anchor apple generic and identifier "{IDENTIFIER}" and certificate leaf[subject.OU] = "Q6L2SF6YDW"',
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+    except subprocess.CalledProcessError:
+        raise ValueError(
+            "Claude.app failed macOS signature verification; "
+            "reinstall Claude from its official source, then open it again"
+        ) from None
     signature = subprocess.run(
         ["/usr/bin/codesign", "-d", "-r-", str(path)], check=True, capture_output=True, timeout=5
     )
@@ -128,6 +135,22 @@ def build(paths, write):
                 )
 
 
+def accept_update(paths, record, current):
+    """Follow a Claude Desktop update that passed the full signature check."""
+    with lock(paths.manifest.parent / "install.lock"):
+        manifest = json.loads(paths.manifest.read_text())
+        if manifest.get("mac_app") != record:
+            return False  # A concurrent install or uninstall owns the manifest now.
+        manifest["mac_app"] = current
+        if current["executable"] != record["executable"]:
+            binaries = set(manifest.get("binaries", []))
+            binaries.discard(record["executable"])
+            binaries.add(current["executable"])
+            manifest["binaries"] = sorted(binaries)
+        atomic_write(paths.manifest, json_bytes(manifest))
+        return True
+
+
 def launch(paths, args):
     if args:
         raise ValueError("Claude Guard only supports opening the application")
@@ -154,8 +177,11 @@ def launch(paths, args):
             raise ValueError(
                 f"{verdict.reason}\nAllowed country: {verdict.allowed_country}\n{detail or 'Country and IP unavailable'}"
             )
-        if identify(Path(record["path"])) != record:
-            raise ValueError("Claude.app changed; inspect it and rerun installation")
+        current = identify(Path(record["path"]))
+        # identify() just re-ran the full bundle and signature checks, so a
+        # difference from the stored record is a genuine Anthropic-signed
+        # update (Claude Desktop updates itself in place), not tampering.
+        updated = current if current != record and accept_update(paths, record, current) else None
         if not service.healthy(paths):
             raise ValueError("runtime monitor stopped during verification")
         preferences = config.load(paths)
@@ -163,5 +189,8 @@ def launch(paths, args):
     notify_success = preferences["success_notifications"]
     flags = ["--env", "TZ=" + env["TZ"]] if "TZ" in env else []
     subprocess.run(["/usr/bin/open", *flags, "-a", record["path"]], check=True, timeout=15, env=env)
-    if notify_success:
-        dialogs.notify(f"{detail}\nTimezone for new launches: {launch_timezone_label(preferences)}")
+    message = f"{detail}\nTimezone for new launches: {launch_timezone_label(preferences)}"
+    if updated:
+        message = "Claude.app was updated; the guard verified the new version.\n" + message
+    if updated or notify_success:
+        dialogs.notify(message)

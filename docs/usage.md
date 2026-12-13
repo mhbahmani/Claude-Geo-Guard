@@ -255,7 +255,7 @@ Nonempty HTTP(S)/ALL proxy variables cause denial because family-specific verifi
 
 ## Updating and uninstalling
 
-Run `./install.sh --dry-run` and `./install.sh --yes` from the new checkout to update. No duplicate hooks or PATH blocks are created. Rerun after Desktop package updates: a same-path binary replacement remains monitored, while changed launcher paths are refreshed by reinstallation. A stale/missing executable fails closed. `doctor` reports changed source entries. Review newly added Desktop launch methods after updates.
+Run `./install.sh --dry-run` and `./install.sh --yes` from the new checkout to update. No duplicate hooks or PATH blocks are created. Rerun after Desktop package updates: a same-path binary replacement remains monitored, while changed launcher paths are refreshed by reinstallation. On macOS, Claude Desktop's own updates replace Claude.app in place; every guarded launch re-verifies Apple's code-signing checks and records the new version automatically, so a Claude update needs no guard reinstall. A stale/missing executable fails closed. `doctor` reports changed source entries. Review newly added Desktop launch methods after updates.
 
 ```sh
 ./uninstall.sh

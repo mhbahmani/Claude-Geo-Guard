@@ -23,7 +23,10 @@ def describe(error, *, runtime=False):
     facts = []
 
     verdict = getattr(error, "verdict", None)
-    if verdict is not None:
+    if "signature verification" in str(error):
+        explanation = "Claude.app did not pass Apple’s signature checks, so Claude stayed closed."
+        next_step = "Reinstall Claude from its official source, then open it again."
+    elif verdict is not None:
         heading = "Claude was closed by the guard" if runtime else "Couldn’t verify your connection"
         explanation = (
             "The guard could not verify the connection, so Claude was closed."
