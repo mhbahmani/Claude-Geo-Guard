@@ -92,6 +92,18 @@ def test_runtime_alert_requests_focus_until_dismissed(monkeypatch):
     assert script.startswith("activate\n") and "giving up" not in script
 
 
+def test_dialog_describes_signature_failure_with_reinstall_guidance():
+    error = ValueError(
+        "Claude.app failed macOS signature verification; "
+        "reinstall Claude from its official source, then open it again"
+    )
+
+    message = dialogs.describe(error)
+
+    assert "did not pass Apple’s signature checks, so Claude stayed closed." in message
+    assert "Reinstall Claude from its official source, then open it again." in message
+
+
 def test_runtime_dialog_formats_detected_family():
     verdict = Verdict(
         False,
@@ -114,7 +126,7 @@ def test_native_cli_only_prerequisites():
 
 
 @pytest.mark.parametrize(
-    "case", ["allowed", "denied", "inactive", "changed", "stopped", "disabled"]
+    "case", ["allowed", "denied", "inactive", "updated", "stopped", "disabled", "tampered"]
 )
 def test_guarded_launch(isolated, monkeypatch, case):
     from claude_geo_guard.platforms.macos import application
@@ -127,7 +139,14 @@ def test_guarded_launch(isolated, monkeypatch, case):
         isolated.guard_config,
         json_bytes(dict(DEFAULTS, enabled=case != "disabled", timezone="Europe/London")),
     )
-    record = {"path": str(isolated.home / "Claude Test.app")}
+    record = {
+        "path": str(isolated.home / "Claude Test.app"),
+        "executable": str(isolated.home / "Claude Test.app/Contents/MacOS/Claude"),
+        "identity": "a1b2c3",
+        "inode": 11,
+        "modified": 12,
+    }
+    updated_record = dict(record, identity="d4f5e6", inode=22, modified=33)
     atomic_write(isolated.manifest, json_bytes({"mac_app": record}))
     monkeypatch.setattr(
         application.service, "healthy", Mock(side_effect=[case != "inactive", case != "stopped"])
@@ -137,7 +156,21 @@ def test_guarded_launch(isolated, monkeypatch, case):
         "check",
         lambda: Verdict(case != "denied", "policy", {4: "GB"}, "GB", {4: "1.1.1.1"}),
     )
-    monkeypatch.setattr(application, "identify", lambda _: {} if case == "changed" else record)
+    if case == "tampered":
+        monkeypatch.setattr(
+            application,
+            "identify",
+            Mock(
+                side_effect=ValueError(
+                    "Claude.app failed macOS signature verification; "
+                    "reinstall Claude from its official source, then open it again"
+                )
+            ),
+        )
+    else:
+        monkeypatch.setattr(
+            application, "identify", lambda _: updated_record if case == "updated" else record
+        )
     monkeypatch.setattr(application.dialogs, "progress_command", lambda _: None)
     launch = Mock()
     monkeypatch.setattr(application.subprocess, "run", launch)
@@ -151,12 +184,8 @@ def test_guarded_launch(isolated, monkeypatch, case):
         launch.assert_called_once_with(
             ["/usr/bin/open", "-a", record["path"]], check=True, timeout=15
         )
-    elif case == "allowed":
+    elif case in ("allowed", "updated"):
         application.launch(isolated, [])
-        assert (
-            "Timezone for new launches: Europe/London"
-            in application.dialogs.notify.call_args.args[0]
-        )
         assert launch.call_args.args[0] == [
             "/usr/bin/open",
             "--env",
@@ -164,10 +193,75 @@ def test_guarded_launch(isolated, monkeypatch, case):
             "-a",
             record["path"],
         ]
+        if case == "updated":
+            import json
+
+            # A verified update is recorded, so the next launch needs no reinstall.
+            manifest = json.loads(isolated.manifest.read_text())
+            assert manifest["mac_app"] == updated_record
+            assert (
+                "Claude.app was updated; the guard verified the new version."
+                in application.dialogs.notify.call_args.args[0]
+            )
+        else:
+            assert "Claude.app was updated" not in application.dialogs.notify.call_args.args[0]
+            assert (
+                "Timezone for new launches: Europe/London"
+                in application.dialogs.notify.call_args.args[0]
+            )
     else:
         with pytest.raises(ValueError):
             application.launch(isolated, [])
         launch.assert_not_called()
+
+
+def test_accept_update_rewrites_only_the_mac_app_record(isolated):
+    import json
+
+    from claude_geo_guard.platforms.macos import application
+    from claude_geo_guard.storage import atomic_write, json_bytes
+
+    old = {
+        "path": "/Applications/Claude.app",
+        "executable": "Claude",
+        "identity": "a",
+        "inode": 1,
+        "modified": 2,
+    }
+    new = dict(old, identity="b", inode=3, modified=4)
+    atomic_write(isolated.manifest, json_bytes({"mac_app": old, "files": {"kept": True}}))
+    assert application.accept_update(isolated, old, new)
+    manifest = json.loads(isolated.manifest.read_text())
+    assert manifest["mac_app"] == new
+    assert manifest["files"] == {"kept": True}
+
+
+def test_accept_update_follows_a_changed_executable_path(isolated):
+    import json
+
+    from claude_geo_guard.platforms.macos import application
+    from claude_geo_guard.storage import atomic_write, json_bytes
+
+    old = {"path": "/Applications/Claude.app", "executable": "Claude", "identity": "a"}
+    new = dict(old, executable="/Applications/Claude.app/Contents/MacOS/Renamed", identity="b")
+    atomic_write(isolated.manifest, json_bytes({"mac_app": old, "binaries": [old["executable"]]}))
+    assert application.accept_update(isolated, old, new)
+    manifest = json.loads(isolated.manifest.read_text())
+    assert manifest["binaries"] == [new["executable"]]
+
+
+def test_accept_update_leaves_a_replaced_manifest_alone(isolated):
+    import json
+
+    from claude_geo_guard.platforms.macos import application
+    from claude_geo_guard.storage import atomic_write, json_bytes
+
+    old = {"path": "/Applications/Claude.app"}
+    new = dict(old, inode=2)
+    foreign = {"path": "/Other.app"}
+    atomic_write(isolated.manifest, json_bytes({"mac_app": foreign}))
+    assert not application.accept_update(isolated, old, new)
+    assert json.loads(isolated.manifest.read_text())["mac_app"] == foreign
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires native macOS applet compiler")
