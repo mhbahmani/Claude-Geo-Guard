@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -48,6 +49,7 @@ class Guard:
             input=payload,
             capture_output=True,
             text=True,
+            timeout=10,
             env={**os.environ, **env},
         )
 
@@ -108,20 +110,56 @@ def test_unverifiable_network_never_blocks(guard):
     assert guard.calls() == calls  # The outage is checked once, not per tool call.
 
 
-def test_denial_stops_the_turn_without_telling_the_model(guard):
+def test_route_inspection_failure_is_visible_in_check_but_silent_in_session(guard):
+    fake_ip = guard.bins / "ip"
+    fake_ip.write_text(fake_ip.read_text().replace("Network is unreachable", "Permission denied"))
+    report = subprocess.run([guard.command, "check"], capture_output=True, text=True)
+    assert report.returncode == 2 and "IPv6 route lookup failed" in report.stdout
+    hook = guard.hook("PreToolUse")
+    assert (hook.returncode, hook.stdout, hook.stderr) == (0, "", "")
+
+    quarantine = Mock(active=False)
+    quarantine.finish_if_exited.return_value = False
+    killer = Mock()
+    assert monitor.tick(
+        {APP.executable},
+        scanner=lambda *_: [APP],
+        checker=checker.check,
+        killer=killer,
+        quarantine=quarantine,
+        connectivity=monitor.Connectivity(),
+    ) == [APP]
+    quarantine.engage.assert_not_called()
+    killer.assert_not_called()
+
+
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "UserPromptExpansion", "PreToolUse"])
+def test_denial_waits_for_recovery_without_output(guard, event):
     (guard.bins / "FAKE_COUNTRY").write_text("FR")
-    tool = guard.hook("PreToolUse")
-    assert tool.returncode == 0 and not tool.stderr
-    response = json.loads(tool.stdout)
-    # A tool denial reason would be fed to the model; a stop reason is shown to the user only.
-    assert set(response) == {"continue", "stopReason"} and response["continue"] is False
-    assert "detected FR" in response["stopReason"]
-    assert "back in GB" in response["stopReason"]
-    prompt = guard.hook("UserPromptSubmit")
-    assert prompt.returncode == 2 and not prompt.stdout
-    assert "detected FR" in prompt.stderr
-    (guard.bins / "FAKE_COUNTRY").write_text("GB")
-    assert guard.hook("UserPromptSubmit").returncode == 0  # A denial is never reused.
+    with subprocess.Popen(
+        [guard.command, "hook"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as pending:
+        try:
+            pending.stdin.write(json.dumps({"hook_event_name": event}))
+            pending.stdin.close()
+            pending.stdin = None
+            deadline = time.monotonic() + 5
+            while not guard.paths.verdict_hold.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert guard.paths.verdict_hold.exists()
+            assert pending.poll() is None
+            (guard.bins / "FAKE_COUNTRY").write_text("GB")
+            guard.paths.verdict.unlink(missing_ok=True)  # Advance the disposable recheck.
+            assert pending.communicate(timeout=8) == ("", "")
+            assert pending.returncode == 0
+        finally:
+            if pending.poll() is None:
+                pending.kill()
+                pending.wait()
 
 
 def test_monitor_publishes_until_the_next_check_and_clears_on_route_change(isolated, monkeypatch):
@@ -134,12 +172,13 @@ def test_monitor_publishes_until_the_next_check_and_clears_on_route_change(isola
         os.utime(source, (1, 1))
     share = monitor._sharer(isolated, 15)
     share(ALLOWED)
-    kind, _message, _written, expires = verdict_cache.read(isolated)
+    kind, _written, expires = verdict_cache.read(isolated)
     assert kind == "allow"
     assert expires >= time.time() + 15 + verdict_cache.MONITOR_SLACK_SECONDS - 2
     share(MISMATCH)
-    kind, message, _written, expires = verdict_cache.read(isolated)
-    assert kind == "deny" and "detected FR" in message and expires <= time.time()
+    kind, _written, expires = verdict_cache.read(isolated)
+    assert kind == "deny" and expires > time.time()
+    assert isolated.verdict.read_text().split() == [str(expires), "deny"]
 
     calls = []
     connectivity = monitor.Connectivity(routes=lambda: SimpleNamespace(fingerprint="new"))
@@ -148,8 +187,6 @@ def test_monitor_publishes_until_the_next_check_and_clears_on_route_change(isola
         {"/opt/claude"},
         checker=lambda: ALLOWED,
         scanner=lambda binaries, previous: [APP],
-        pauser=lambda found, binaries=(): [],
-        resumer=lambda paused: None,
         killer=Mock(),
         notifier=Mock(),
         connectivity=connectivity,
@@ -207,9 +244,15 @@ def test_missing_policy_invalidates_both_cache_paths(guard):
     assert guard.hook().returncode == 0
     guard.paths.guard_config.unlink()
     assert verdict_cache.read(guard.paths) is None
-    result = guard.hook("UserPromptSubmit")
-    assert result.returncode == 2
-    assert "configuration is missing" in result.stderr
+    with subprocess.Popen(
+        [guard.command, "hook"], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as pending:
+        try:
+            time.sleep(0.5)
+            assert pending.poll() is None
+        finally:
+            pending.terminate()
+            assert pending.communicate(timeout=3) == (b"", b"")
 
 
 def test_general_egress_alone_cannot_verify_claude(isolated, monkeypatch):
@@ -223,3 +266,76 @@ def test_general_egress_alone_cannot_verify_claude(isolated, monkeypatch):
         routes=lambda: SimpleNamespace(families=(4,), fingerprint="test"), environ={}
     )
     assert not result.allowed and result.transient
+
+
+def test_all_events_wait_beyond_old_deadline_and_continue_once(guard, tmp_path):
+    """A disposable host model, not a claim about a real Claude host version."""
+    (guard.bins / "FAKE_COUNTRY").write_text("FR")
+    hosts = []
+    script = """
+import json, subprocess, sys
+from pathlib import Path
+result = subprocess.run([sys.argv[1], 'hook'],
+                        input=json.dumps({'hook_event_name': sys.argv[2]}),
+                        text=True, capture_output=True)
+if result.returncode == 0 and not result.stdout and not result.stderr:
+    Path(sys.argv[3]).write_text('continued once')
+sys.exit(result.returncode)
+"""
+    import sys
+
+    try:
+        for event in ("UserPromptSubmit", "UserPromptExpansion", "PreToolUse"):
+            marker = tmp_path / event
+            host = subprocess.Popen(
+                [sys.executable, "-c", script, guard.command, event, marker],
+                start_new_session=True,
+            )
+            hosts.append((host, marker))
+        time.sleep(31)
+        assert all(host.poll() is None and not marker.exists() for host, marker in hosts)
+        # A policy edit makes a current verification due without replaying input.
+        preferences = config.load(guard.paths)
+        preferences["allowed_country"] = "FR"
+        atomic_write(guard.paths.guard_config, json_bytes(preferences))
+        for host, marker in hosts:
+            assert host.wait(timeout=25) == 0
+            assert marker.read_text() == "continued once"
+        assert guard.calls() <= 15  # At most four shared full checks plus a policy-change retry.
+    finally:
+        for host, _ in hosts:
+            if host.poll() is None:
+                os.killpg(host.pid, signal.SIGTERM)
+                host.wait(timeout=5)
+
+
+@pytest.mark.parametrize("exit_path", ["cancel", "deadline"])
+def test_cancel_or_short_host_deadline_discards_pending_operation(guard, exit_path):
+    (guard.bins / "FAKE_COUNTRY").write_text("FR")
+    with subprocess.Popen(
+        [guard.command, "hook"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as pending:
+        try:
+            pending.stdin.write(json.dumps({"hook_event_name": "PreToolUse"}))
+            pending.stdin.close()
+            pending.stdin = None
+            end = time.monotonic() + 5
+            while not guard.paths.verdict_hold.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            assert guard.paths.verdict_hold.exists() and pending.poll() is None
+            if exit_path == "deadline":
+                with pytest.raises(subprocess.TimeoutExpired):
+                    pending.communicate(timeout=0.1)
+            pending.terminate()  # A disposable compatible host cancels at its deadline.
+            assert pending.communicate(timeout=3) == ("", "")
+            assert pending.returncode != 0  # Host must not continue this operation.
+            (guard.bins / "FAKE_COUNTRY").write_text("GB")
+            assert pending.poll() is not None  # Recovery cannot replay canceled input.
+        finally:
+            if pending.poll() is None:
+                pending.kill()
+                pending.wait(timeout=3)

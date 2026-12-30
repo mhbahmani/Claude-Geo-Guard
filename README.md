@@ -14,6 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/mhbahmani/Claude-Geo-Guard/master/i
 
 Run without flags for guided setup. Press Enter to accept each value in brackets, including your saved settings on reinstall. Review the plan, then press Enter to install or type `no` to cancel. Use `--yes` for unattended installation or `--dry-run` for a preview. It installs the **latest release** and defaults to **GB**. To pass options, replace the final `sh` with `sh -s -- --country DE` (choose your country), `sh -s -- --skip-desktop` (CLI only), or `sh -s -- --dev` (master).
 
+To install the latest commit of a published branch from a checkout, run `./install.sh --branch NAME`. When using the curl command above, pass `sh -s -- --branch NAME`. Branch installs show the commit ID in `claude-geo-guard version`; rerun the same command to update that branch.
+
 ## After installation
 
 - **macOS:** Open `~/Applications/Claude Guard.app` and pin it to the Dock. Opening the original Claude.app bypasses the pre-launch check.
@@ -24,6 +26,8 @@ Setup asks whether to enable the guard immediately. Press Enter for yes on first
 
 With protection enabled, the Desktop launcher shows a progress window while checking your public IP and country. The CLI shows animated dots in the terminal, or a single status line when stderr is redirected. Claude starts only after verification succeeds. A timeout keeps it closed. On Linux, reinstall from this checkout with `python3 -IB run.py install --yes` to repair an existing Claude-generated menu entry.
 
+When a Code hook detects a confirmed country, IP or policy failure, it silently keeps that prompt or tool call pending. A fresh passing check continues the same action once; the guard never saves or replays it. Hooks have a one-hour host timeout. A compatible host blocks at that deadline and may show its own notice; cancellation discards the pending action. An initially slow or unreachable network still allows actions, but cannot release an existing hold. Desktop on Linux and macOS pauses network workers on a confirmed failure, resumes after a passing check, and closes after ten unresolved minutes.
+
 Cursor can import Claude Code hooks. The guard silently skips Cursor Agent’s own hook events. Running the `claude` CLI from Cursor’s terminal still uses the guard.
 
 Run `claude-geo-guard check` for a connection report or `claude-geo-guard doctor` to diagnose the installation. Add `--json` to either command for scripts.
@@ -33,6 +37,7 @@ Run `claude-geo-guard` without arguments for the command guide. On Linux, inspec
 ```sh
 claude-geo-guard last-stop               # Explain the last recorded closure
 claude-geo-guard logs                    # Latest 100 entries
+claude-geo-guard logs --details          # Timeline with every recorded event field
 claude-geo-guard logs -f                 # Follow live; Ctrl-C exits
 claude-geo-guard logs -n 200 --since today
 claude-geo-guard logs --json --no-pager  # Journal JSON for scripts
@@ -51,10 +56,10 @@ Settings live in `~/.config/claude-geo-guard/config.json` (`$XDG_CONFIG_HOME/cla
 | `enabled` | `true` | Turns protection on or off. Prefer `claude-geo-guard enable` / `disable`. | Next launch, hook or monitor cycle |
 | `allowed_country` | `"GB"` | ISO country code every check must report. Or run `claude-geo-guard set-country CODE`. | Next check |
 | `allowed_ips` | `[]` | Exact public IPv4/IPv6 addresses that must also match; `[]` disables IP matching. | Next check |
-| `split_tunnel` | `false` | Skips the ifconfig.io probe and checks only the Claude endpoints. | Next check |
+| `split_tunnel` | `false` | Run `claude-geo-guard set-split-tunnel on` to check only the Claude endpoints. Use `off` to include ifconfig.io. | Next check |
 | `timezone` | `null` | IANA timezone such as `"Europe/London"` for Claude processes; `null` selects a timezone for the allowed country. Or run `claude-geo-guard set-timezone ZONE`. | Quit and reopen Claude Desktop; start a new `claude` session |
 | `interval` | `15` | Seconds between monitor checks, 5 to 300. | After the current wait |
-| `grace` | `5` | macOS only: seconds between a graceful and a forced close, 0 to 30. | Next closure |
+| `grace` | `5` | Legacy setting retained for compatibility (0 to 30); runtime pause/closure ignores it. | Next closure |
 | `success_notifications` | `true` | Shows a "connection verified" popup when a guarded Desktop launch passes. | Next Desktop launch |
 | `offline_notifications` | `true` | Shows a notification when the connection cannot be verified and again when it is verified. Claude keeps working either way. | Next check |
 
@@ -94,7 +99,7 @@ flowchart TD
 
 ## Why “best effort”?
 
-Suppose your VPN disconnects just after Desktop passes a check. The monitor waits **15 seconds by default** between checks. Claude can send traffic during that wait and while the next check runs. On Linux, a routing change wakes the monitor immediately and pauses Claude's network side until the new network is verified, which narrows the window but does not close it. A failed check pauses rather than closes Desktop; it reconnects after the next passing check. Launching the original Desktop executable directly also skips the first check, leaving the monitor to detect it later.
+Suppose your VPN disconnects just after Desktop passes a check. The monitor waits **15 seconds by default** between checks. Claude can send traffic during that wait and while the next check runs. On Linux, a routing change wakes the monitor immediately to check the new network. A failed check pauses rather than closes Desktop; it reconnects after the next passing check. Launching the original Desktop executable directly also skips the first check, leaving the monitor to detect it later.
 
 The two Claude traces test destination-specific routing directly. For example, if the web trace sees a UK IP but the API trace sees a German IP, a GB policy denies access in either mode. A passing result describes those probe connections at that moment. A later request, another hostname, or a proxy configured inside Claude can use a different route. The guard cannot enforce the route of every application request.
 

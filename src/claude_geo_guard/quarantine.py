@@ -2,8 +2,10 @@
 
 import json
 import logging
+import math
 import time
 
+from .checker import Verdict
 from .platforms import backend
 from .storage import atomic_write, json_bytes, read
 
@@ -48,8 +50,11 @@ class Quarantine:
         self.verdict = None
         self.binaries = frozenset()
         self.targets = []
+        self.helpers = set()
         self.frozen = {}
         self.escalated = False
+        self.socket_error = False
+        self.maintained_at = 0.0
 
     def _clear(self):
         self._reset()
@@ -63,13 +68,48 @@ class Quarantine:
     def expired(self):
         return self.active and time.monotonic() - self.since >= self.limit
 
+    def finish_if_exited(self, processes, binaries=()):
+        """Remember descendants across reparenting, including Electron workers that
+        run the same executable as the main process."""
+        if not self.active:
+            return False
+        self.binaries = self.binaries.union(binaries)
+        parents = {p.pid: p for p in processes}
+        for p in processes:
+            parent = parents.get(p.parent)
+            if parent and parent.start <= p.start:
+                self.helpers.add((p.pid, p.start))
+        if any(
+            p.executable in self.binaries and (p.pid, p.start) not in self.helpers
+            for p in processes
+        ):
+            return False
+        remaining = {(p.pid, p.start): p for p in processes}
+        remaining.update({k: p for k, p in self.frozen.items() if self._alive(p)})
+        # Frozen helpers cannot handle their parent's exit. Finish the closed app's
+        # tree without letting its network workers run again.
+        if remaining:
+            survivors = self.adapter.halt(list(remaining.values()))
+            if survivors:
+                # Retry cleanup on the next maintenance pass, even when the
+                # remaining helper is detached and has an unregistered binary.
+                self.targets = survivors
+                self.frozen = {(p.pid, p.start): p for p in survivors}
+                self._save()
+                return True
+        _log("runtime_pause_ended", logging.INFO, reason="Claude exited")
+        self._clear()
+        return True
+
     def engage(self, processes, binaries, verdict, adopted=()):
         first = not self.active
         if first:
             self.since = time.monotonic()
-        self.verdict, self.binaries = verdict, frozenset(binaries)
+        self.verdict = verdict
         self.targets = list(processes)
         self.frozen.update({(p.pid, p.start): p for p in adopted})
+        if self.finish_if_exited(processes, binaries):
+            return
         self.maintain(rescan=False, announce=not first)
         if first:
             _log(
@@ -89,17 +129,24 @@ class Quarantine:
             return
         if rescan:
             self.targets = self.adapter.scan(self.binaries, self.targets)
-            if not self.targets and not any(map(self._alive, self.frozen.values())):
-                _log("runtime_pause_ended", logging.INFO, reason="Claude exited")
-                self._clear()
+            if self.finish_if_exited(self.targets):
                 return
+        self.maintained_at = time.monotonic()
         keep = frozenset() if self.escalated else self.binaries
         self.frozen.update({(p.pid, p.start): p for p in self.adapter.pause(self.targets, keep)})
         if not self.escalated:
             running = [
                 p for p in self.adapter.expand(self.targets) if (p.pid, p.start) not in self.frozen
             ]
-            if self.adapter.connected(running):
+            try:
+                connected = self.adapter.connected(running)
+                self.socket_error = False
+            except OSError as error:
+                if not self.socket_error:
+                    _log("runtime_socket_inspection_failed", error_type=type(error).__name__)
+                self.socket_error = True
+                connected = False  # Workers remain paused; retry next active maintenance pass.
+            if connected:
                 self.escalated = True
                 _log("runtime_pause_escalated", reason="a window process opened a connection")
                 if announce:
@@ -113,7 +160,7 @@ class Quarantine:
         current = self.adapter.inspect(process.pid)
         return current is not None and current.start == process.start
 
-    def release(self, reason, announce=True):
+    def release(self, reason, announce=True, *, verified_country=None):
         if not self.active:
             return
         self.adapter.resume(list(self.frozen.values()))
@@ -124,13 +171,15 @@ class Quarantine:
             paused_seconds=round(time.monotonic() - self.since, 1),
         )
         if announce:
-            target = (self.verdict and self.verdict.allowed_country) or "your allowed country"
+            target = verified_country or "your allowed country"
             self.announce(f"Connection verified in {target}. Claude resumed.")
         self._clear()
 
     def close(self, notifier):
         """The pause limit passed without a passing check: stop everything, then confirm."""
         processes = self.adapter.scan(self.binaries, self.targets)
+        if self.finish_if_exited(processes):
+            return
         processes += [p for p in self.frozen.values() if p not in processes]
         verdict = self.verdict
         reason = verdict.reason if verdict else "paused before the monitor restarted"
@@ -142,8 +191,6 @@ class Quarantine:
             process_count=len(processes),
             grace_seconds=0,
         )
-        if verdict is not None:
-            notifier(verdict)
         survivors = self.adapter.halt(processes)
         _log(
             "runtime_stop_finished",
@@ -151,33 +198,88 @@ class Quarantine:
             verified=not survivors,
             survivors=[p.pid for p in survivors],
         )
+        if survivors:
+            self.targets = survivors
+            self.frozen = {(p.pid, p.start): p for p in survivors}
+            self._save()
+            return
+        if verdict is not None:
+            notifier(verdict)
         self._clear()
 
     def _save(self):
         if self.state is None:
             return
-        identities = [[p.pid, p.start] for p in self.frozen.values()]
+        identities = [[p.pid, p.start, p.executable] for p in self.frozen.values()]
         try:
-            atomic_write(self.state, json_bytes({"frozen": identities}))
+            atomic_write(
+                self.state,
+                json_bytes(
+                    {
+                        "frozen": identities,
+                        # Restore the alert without persisting public IPs or the allowlist.
+                        "reason": self.verdict.reason if self.verdict else None,
+                        "allowed_country": self.verdict.allowed_country if self.verdict else None,
+                        "countries": self.verdict.countries if self.verdict else {},
+                        "targets": [[p.pid, p.start, p.executable] for p in self.targets],
+                        "escalated": self.escalated,
+                        "helpers": sorted(self.helpers),
+                        "since": time.time() - (time.monotonic() - self.since),
+                    }
+                ),
+            )
         except OSError as error:
             _log("pause_state_unwritable", error_type=type(error).__name__)
 
     def recover(self, binaries):
         """Take over processes a crashed monitor left frozen; the next check decides."""
         try:
-            identities = json.loads(read(self.state) or b"{}").get("frozen", [])
-            frozen = [
-                p
-                for pid, start in identities
-                if (p := self.adapter.inspect(pid)) is not None and p.start == start
-            ]
+            saved = json.loads(read(self.state) or b"{}")
+
+            def identity(pid, start):
+                return pid, tuple(start) if isinstance(start, list) else start
+
+            self.helpers = {identity(*key) for key in saved.get("helpers", [])}
+
+            def restore(identities):
+                return [
+                    p
+                    for pid, start, *executable in identities
+                    if (p := self.adapter.inspect(pid)) is not None
+                    and p.start == identity(pid, start)[1]
+                    and (not executable or executable == [p.executable])
+                ]
+
+            frozen = restore(saved.get("frozen", []))
+            targets = restore(saved.get("targets", []))
+            self.escalated = saved.get("escalated") is True
         except (OSError, ValueError, TypeError, AttributeError):
-            frozen = []
-        if not frozen:
+            frozen, targets = [], []
+        if not (frozen or targets):
             self._clear()
             return
-        self.since = time.monotonic()
+        # Older pause records contain only process identities and timing.
+        countries = saved.get("countries")
+        target = saved.get("allowed_country")
+        reason = saved.get("reason")
+        self.verdict = Verdict(
+            False,
+            reason if isinstance(reason, str) else "unresolved pause before monitor restart",
+            {
+                family: countries[str(family)]
+                for family in (4, 6)
+                if isinstance(countries, dict) and isinstance(countries.get(str(family)), str)
+            },
+            target if isinstance(target, str) else None,
+        )
+        since = saved.get("since")
+        elapsed = (
+            max(0, time.time() - since)
+            if type(since) in (int, float) and math.isfinite(since)
+            else 0
+        )
+        self.since = time.monotonic() - elapsed
         self.binaries = frozenset(binaries)
-        self.targets = list(frozen)
+        self.targets = list(dict.fromkeys([*targets, *frozen]))
         self.frozen = {(p.pid, p.start): p for p in frozen}
         _log("runtime_pause_recovered", paused_count=len(frozen))

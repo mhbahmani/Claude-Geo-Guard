@@ -18,7 +18,6 @@ from . import (
     releases,
     reports,
     shell,
-    verdict_cache,
 )
 from .checker import check
 from .platforms import backend
@@ -43,6 +42,7 @@ Manage
   enable / disable  Turn protection on or off
   set-country CODE  Change the allowed country
   set-timezone ZONE Set the timezone for new Claude sessions
+  set-split-tunnel on|off  Skip or restore the ifconfig.io check
   install           Install, update, or repair Claude Geo Guard
   uninstall         Remove the installation
 
@@ -81,16 +81,20 @@ def show_logs(args):
         "--user",
         "--unit=claude-geo-guard.service",
         f"--lines={args.lines}",
-        "--output=json" if args.json else "--output=short-iso",
+        "--output=json",
     ]
     if args.follow:
         command.append("--follow")
     if args.since:
         command.extend(["--since", args.since])
-    if args.no_pager or args.follow or not sys.stdout.isatty():
+    if args.json and (args.no_pager or args.follow or not sys.stdout.isatty()):
         command.append("--no-pager")
     try:
-        return subprocess.run(command).returncode
+        if args.json:
+            return subprocess.run(command).returncode
+        from .log_timeline import display
+
+        return display(command, args)
     except KeyboardInterrupt:
         return 0
 
@@ -111,7 +115,11 @@ def parser():
     )
     logs.add_argument("--since", metavar="TIME", help="start time, e.g. today or '10 minutes ago'")
     logs.add_argument("--no-pager", action="store_true", help="print directly without a pager")
-    logs.add_argument("--json", action="store_true", help="output journal entries as JSON")
+    formats = logs.add_mutually_exclusive_group()
+    formats.add_argument(
+        "--details", action="store_true", help="show every event field below its timeline entry"
+    )
+    formats.add_argument("--json", action="store_true", help="output journal entries as JSON")
     sub.add_parser("version", help="show the Claude Geo Guard version")
     for name in ("check", "doctor"):
         sub.add_parser(name).add_argument(
@@ -147,6 +155,10 @@ def parser():
     )
     country = sub.add_parser("set-country", help="change the installed allowed country")
     country.add_argument("country", metavar="CODE")
+    split = sub.add_parser(
+        "set-split-tunnel", description="Skip ifconfig.io with on, or restore it with off."
+    )
+    split.add_argument("mode", choices=("on", "off"))
     install.add_argument(
         "--timezone",
         metavar="ZONE",
@@ -167,12 +179,16 @@ def parser():
     install.add_argument(
         "--grace",
         type=float,
-        help="termination grace seconds, 0..30 (default 5; retained on reinstall)",
+        help="legacy grace setting, 0..30 (retained for compatibility; ignored by runtime)",
     )
     sub.add_parser("uninstall")
     mon = sub.add_parser("monitor")
     mon.add_argument("--interval", type=float, help="override config interval for this invocation")
-    mon.add_argument("--grace", type=float, help="override config grace for this invocation")
+    mon.add_argument(
+        "--grace",
+        type=float,
+        help="legacy compatibility option; runtime pause/closure ignores grace",
+    )
     mon.add_argument(
         "--pause-limit",
         type=float,
@@ -237,23 +253,11 @@ def main(argv=None):
             if response is not None:
                 print(json.dumps(response))
                 return 0
-            if not config.load(paths)["enabled"]:
-                return 0
             logging.getLogger("claude-geo-guard").addHandler(logging.NullHandler())
-            # An unverifiable network carries no evidence of a mismatch: never block on it.
-            kind, message = verdict_cache.current(paths, check)
-            if kind != "deny":
-                return 0
-            if event is None:
-                event = _hook_input()
-            if event is not None and event.get("hook_event_name") == "PreToolUse":
-                # Ends the turn. Unlike a tool denial, the reason is shown to the
-                # user only and never becomes part of the conversation.
-                print(json.dumps({"continue": False, "stopReason": message}))
-                return 0
-            # Prompt hooks block the message and show this only to the user.
-            print(message, file=sys.stderr)
-            return 2
+            from .hook_wait import wait
+
+            wait(paths, check)
+            return 0
         if args.command == "check":
             verdict = check()
             result = verdict.as_dict()
@@ -354,6 +358,8 @@ def main(argv=None):
             print("Claude Geo Guard is enabled." if enabled else config.DISABLED_MESSAGE)
         elif args.command == "set-country":
             print(json.dumps(installer.set_country(paths, args.country), indent=2))
+        elif args.command == "set-split-tunnel":
+            print(json.dumps(installer.set_split_tunnel(paths, args.mode == "on"), indent=2))
         elif args.command == "set-timezone":
             print(json.dumps(installer.set_timezone(paths, args.timezone), indent=2))
         elif args.command == "uninstall":
@@ -368,9 +374,11 @@ def main(argv=None):
                 desktop_launcher.launch(paths, forwarded)
             else:
                 manifest = installer.load_manifest(paths) or {}
-                cli_launcher.launch(paths, forwarded, manifest.get("claude_binary"))
+                return cli_launcher.launch(paths, forwarded, manifest.get("claude_binary"))
         return 0
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        if args.command == "hook":
+            return 2
         label = {
             "code": "Claude Geo Guard blocked CLI launch",
             "install": "Claude Geo Guard installation failed; nothing was changed",
@@ -388,7 +396,8 @@ def main(argv=None):
             )
         return 2
     except (EOFError, KeyboardInterrupt):
-        print("Installation or command canceled.", file=sys.stderr)
+        if args.command != "hook":
+            print("Installation or command canceled.", file=sys.stderr)
         return 2
 
 

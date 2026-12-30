@@ -17,6 +17,14 @@ Omit `-s -- --dry-run` for interactive installation, or pass options after `sh -
 
 `./install.sh` in a checkout installs that checkout's files, including uncommitted changes. Pass `--release` to download the latest published release instead, or `--dev` for master. With `--dev`, `claude-geo-guard version` shows the release number and the first eight characters of the installed commit, for example `0.14.0-79cc91bc`. The guard's private package under `~/.local/share/claude-geo-guard/lib` is always replaced from the source being installed. Files that were edited or copied there by hand are listed, and their previous contents are kept in the backup journal.
 
+To install the latest commit from a specific published GitHub branch:
+
+```sh
+./install.sh --branch feature/my-branch
+```
+
+`--branch NAME` and `--branch=NAME` work both from a checkout and when passed after `sh -s --` in the curl command. The branch must already exist in the upstream repository. The bootstrap downloads its current head, verifies the archive's commit identity, and includes the first eight commit characters in `claude-geo-guard version`. Rerun the same command to fetch the branch's newest commit. Choose only one source option: `--branch`, `--dev`, or `--release`. The installed `claude-geo-guard install` command continues to check published releases.
+
 Dry-run performs read-only environment, JSON, desktop and version checks. It does not write backups, install hooks, contact the provider, start services or launch Claude beyond querying CLI `--version`. Missing requirements or unsupported launch entries abort before mutations. By default all discovered Desktop installations/autostart entries are planned. `--skip-desktop` explicitly requests CLI/hooks-only integration.
 
 The first installation defaults to GB if `--country` is omitted. Use an ISO alpha-2 code to select another country, such as `./install.sh --yes --country DE`. Reinstalling without this option preserves the saved country. After installation, `claude-geo-guard set-country FR` changes it atomically with a retained backup; the next launch, hook and monitor check use FR. No service restart is necessary. `doctor --json` displays `allowed_country`.
@@ -25,7 +33,7 @@ After installation, the guard checks how a fresh interactive Zsh or Bash resolve
 
 ## macOS Desktop
 
-Install from a logged-in graphical session with Claude.app in /Applications or ~/Applications. For a different location, use `./install.sh --desktop-app "/absolute/path/to/Claude.app"`. Open ~/Applications/Claude Guard.app for pre-launch checks and pin it to the Dock. Rerun installation after updating Claude. Preferences, wrappers and backups are under ~/Library/Application Support/claude-geo-guard. The monitor runs as a user LaunchAgent. Use `--skip-desktop` to install only the CLI and hooks.
+Install from a logged-in graphical session with Claude.app in /Applications or ~/Applications. For a different location, use `./install.sh --desktop-app "/absolute/path/to/Claude.app"`. Open ~/Applications/Claude Guard.app for pre-launch checks and pin it to the Dock. Rerun installation after updating Claude. Preferences, wrappers and backups are under ~/Library/Application Support/claude-geo-guard. The monitor runs as a user LaunchAgent. Confirmed failures pause network workers while the window remains usable; a passing check resumes them, and ten unresolved minutes closes Claude. Pause/resume is the only macOS runtime policy. Setup checks that the system `ps` and `lsof` tools needed for role and socket inspection are available. Use `--skip-desktop` to install only the CLI and hooks.
 
 ## Linux prerequisites and paths
 

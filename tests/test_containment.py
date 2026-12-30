@@ -80,6 +80,7 @@ class FakeDesktop:
             assert time.monotonic() < deadline, f"fake desktop did not start: {seen}"
             time.sleep(0.05)
             seen += self.drain()
+        self.initial_processes = self.processes()
 
     def drain(self):
         counts = Counter()
@@ -110,7 +111,7 @@ class FakeDesktop:
         return processes.scan(self.binaries)
 
     def close(self):
-        targets = processes.scan(self.binaries)
+        targets = processes.scan(self.binaries, self.initial_processes)
         for process in targets:
             os.kill(process.pid, signal.SIGKILL)
         try:
@@ -338,6 +339,50 @@ def test_exit_while_paused_ends_quietly():
     assert not held.active
 
 
+def test_remaining_independent_session_keeps_protection():
+    adapter = FakeAdapter()
+    held = Quarantine(None, None, adapter)
+    other = processes.Process(20, 3, 1, "/opt/claude")
+    renderer = processes.Process(12, 3, 10, "/opt/claude")
+    held.engage([adapter.app, renderer, other], {"/opt/claude"}, MISMATCH)
+    reparented = processes.Process(12, 3, 1, "/opt/claude")
+    adapter.scan = Mock(return_value=[other, reparented])
+    held.maintain()
+    assert held.active and adapter.halted == []
+    adapter.scan.return_value = [reparented]
+    notifier = Mock()
+    held.close(notifier)
+    assert not held.active and adapter.halted == [[reparented, adapter.helper]]
+    notifier.assert_not_called()
+
+
+@pytest.mark.parametrize("fake", MODES, indirect=True, ids=["scope", "unscoped"])
+@pytest.mark.parametrize("during_check", [False, True], ids=["before-check", "during-check"])
+def test_force_quit_while_paused_stops_checks(fake, control, tmp_path, during_check):
+    announce = Mock()
+    journal = tmp_path / "paused.json"
+    held = Quarantine(journal, announce, processes)
+    targets = fake.processes()
+    held.engage(targets, fake.binaries, MISMATCH)
+
+    def force_quit():
+        fake.main.kill()
+        fake.main.wait(timeout=5)
+        assert fake.processes(), "Electron helpers should outlive their main process"
+        return ALLOWED
+
+    checker = Mock(side_effect=force_quit)
+    if not during_check:
+        force_quit()
+    assert monitor.tick(fake.binaries, targets, checker=checker, quarantine=held) == []
+    assert checker.call_count == int(during_check)
+    assert not held.active and not journal.exists()
+    assert not processes.scan(fake.binaries, targets)
+    assert monitor.tick(fake.binaries, checker=checker, quarantine=held) == []
+    assert checker.call_count == int(during_check)
+    announce.assert_called_once()
+
+
 def test_crashed_monitor_pause_is_recovered(tmp_path):
     adapter = FakeAdapter()
     first = Quarantine(tmp_path / "paused.json", None, adapter)
@@ -359,3 +404,134 @@ def test_rest_keeps_the_pause_complete_and_stops_at_the_limit():
     assert monitor._rest(wake, 30, held) is False
     assert len(adapter.paused) > started and held.expired()
     assert wake.sleep.call_args.args[0] <= monitor.MAINTAIN_SECONDS
+
+
+def test_incomplete_close_keeps_recoverable_survivors(tmp_path):
+    adapter, notifier = FakeAdapter(), Mock()
+    held = Quarantine(tmp_path / "paused.json", None, adapter, limit=0)
+    held.engage([adapter.app], {adapter.app.executable}, MISMATCH)
+    adapter.halt = Mock(side_effect=[[adapter.app], []])
+    held.close(notifier)
+    assert held.active and held.state.exists()
+    notifier.assert_not_called()
+    held.close(notifier)
+    assert not held.active
+    notifier.assert_called_once_with(MISMATCH)
+
+
+def test_recovery_keeps_window_only_incident(tmp_path):
+    adapter = FakeAdapter()
+    adapter.pause = lambda *_: []
+    held = Quarantine(tmp_path / "pause.json", None, adapter)
+    held.engage([adapter.app], {adapter.app.executable}, MISMATCH)
+    replacement = Quarantine(held.state, None, adapter)
+    replacement.recover({adapter.app.executable})
+    assert replacement.active and replacement.targets == [adapter.app]
+    assert not replacement.frozen
+
+
+def test_recovery_skips_process_that_replaced_its_executable(tmp_path):
+    adapter = FakeAdapter()
+    first = Quarantine(tmp_path / "paused.json", None, adapter)
+    first.engage([adapter.app], {adapter.app.executable}, MISMATCH)
+    adapter.helper = processes.Process(11, 2, 10, "/unrelated")
+    recovered = Quarantine(first.state, None, adapter)
+    recovered.recover({adapter.app.executable})
+    assert not recovered.frozen
+    recovered.release("verified")
+    assert adapter.resumed == [[]]
+
+
+def test_outage_during_pause_only_announces_pause_and_verified_resume():
+    adapter, announce = FakeAdapter(), Mock()
+    held = Quarantine(announce=announce, adapter=adapter)
+    connectivity = monitor.Connectivity(routes=lambda: Mock(fingerprint="same"), announce=announce)
+    for verdict in (MISMATCH, Verdict(False, "unreachable", {}, transient=True), ALLOWED):
+        monitor.tick(
+            {adapter.app.executable},
+            scanner=adapter.scan,
+            checker=lambda: verdict,
+            connectivity=connectivity,
+            quarantine=held,
+        )
+    messages = [call.args[0] for call in announce.call_args_list]
+    assert len(messages) == 2
+    assert "Claude is paused" in messages[0] and "Claude resumed" in messages[1]
+
+
+def test_route_wakeup_cannot_starve_pause_maintenance():
+    adapter = FakeAdapter()
+    held = Quarantine(adapter=adapter)
+    held.engage([adapter.app], {adapter.app.executable}, MISMATCH)
+    held.maintained_at -= monitor.MAINTAIN_SECONDS
+    wake = Mock(sleep=Mock(return_value=True))
+    before = len(adapter.paused)
+    assert monitor._rest(wake, 30, held)
+    assert len(adapter.paused) == before + 1
+
+
+def test_newer_hook_failure_prevents_desktop_resume(isolated):
+    from claude_geo_guard import config, verdict_cache
+    from claude_geo_guard.storage import atomic_write, json_bytes
+
+    atomic_write(isolated.guard_config, json_bytes(config.DEFAULTS))
+    adapter, announce = FakeAdapter(), Mock()
+    held = Quarantine(announce=announce, adapter=adapter)
+    held.engage([adapter.app], {adapter.app.executable}, MISMATCH)
+    verdict_cache.store(isolated, MISMATCH, 15)
+
+    def stale_pass():
+        verdict_cache.store(isolated, MISMATCH, 15)
+        return ALLOWED
+
+    for probe in (stale_pass, lambda: ALLOWED):
+        monitor.tick(
+            {adapter.app.executable},
+            scanner=adapter.scan,
+            checker=probe,
+            quarantine=held,
+            share=monitor._sharer(isolated, 15),
+        )
+        if probe is stale_pass:
+            assert held.active and not adapter.resumed and announce.call_count == 1
+            assert verdict_cache.read(isolated).state == "deny"
+    assert not held.active and adapter.resumed == [[adapter.helper]]
+    assert verdict_cache.read(isolated).state == "allow"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_recovered_pause_notifies_on_closure(tmp_path, legacy):
+    import json
+
+    adapter, notify = FakeAdapter(), Mock()
+    first = Quarantine(tmp_path / "pause.json", adapter=adapter, limit=0)
+    failure = Verdict(False, MISMATCH.reason, {4: "FR"}, "GB", {4: "1.1.1.1"}, ["8.8.8.8"])
+    first.engage([adapter.app], {adapter.app.executable}, failure)
+    raw = first.state.read_text()
+    assert "1.1.1.1" not in raw and "8.8.8.8" not in raw
+    if legacy:
+        data = json.loads(raw)
+        for key in ("reason", "allowed_country", "countries"):
+            del data[key]
+        first.state.write_text(json.dumps(data))
+    second = Quarantine(first.state, adapter=adapter, limit=0)
+    second.recover({adapter.app.executable})
+    assert second.expired()
+    second.close(notify)
+    notify.assert_called_once()
+    if not legacy:
+        assert notify.call_args.args[0] == MISMATCH
+    assert not second.active
+
+
+def test_resume_notification_uses_new_country():
+    adapter, announce = FakeAdapter(), Mock()
+    held = Quarantine(announce=announce, adapter=adapter)
+    held.engage([adapter.app], {adapter.app.executable}, MISMATCH)
+    monitor.tick(
+        {adapter.app.executable},
+        scanner=adapter.scan,
+        checker=lambda: Verdict(True, "verified", {4: "DE"}, "DE"),
+        quarantine=held,
+    )
+    assert announce.call_args.args[0] == "Connection verified in DE. Claude resumed."

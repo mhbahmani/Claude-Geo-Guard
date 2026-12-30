@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.18.1
+
+- On macOS, the guard now clears unread terminal input when restoring a foreground CLI session after a forced kill. This keeps pending mouse reports and keystrokes from reaching the shell. Normal exits and interrupts are unchanged.
+
+## 0.18.0
+
+- Claude Code hooks now hold a prompt or tool call silently after a confirmed policy failure. The original action continues once verification passes or protection is disabled. The guard never saves or replays the input. The host can cancel a pending action after one hour.
+- macOS Desktop now pauses network workers on a confirmed failure and resumes after a passing check. On Linux and macOS, an unresolved pause closes Desktop after ten minutes. The monitor preserves the deadline and closure alert across crashes.
+- A newer hook denial prevents an older check from resuming Desktop. A running Linux monitor invalidates cached hook results on route changes even when Desktop is closed.
+- Waiting hooks wake on file changes or cache expiry. macOS groups process and socket checks during a pause.
+- `claude-geo-guard logs` shows a timeline. Interactive CLI launches restore terminal scrolling after a forced kill. The installer supports `--branch NAME` for published branches.
+
+**Upgrading** — Run `claude-geo-guard install` to update the guard and migrate its managed hooks. Restart existing Claude sessions to load the new hooks. Silent waiting covers hook checkpoints and cannot interrupt a request already in progress.
+
+## 0.17.1
+
+- The monitor discards an in-progress check when the country, IP allowlist or split-tunnel setting changes and retries once with the new settings. The discarded result cannot pause or close Claude.
+- A route inspection timeout keeps running sessions open unless a probe confirmed a mismatch. New launches still require verification.
+- Linux routing changes trigger a check without pausing Claude. An existing policy pause stays in place until a check passes.
+- When a provider times out and another reports a country or IP mismatch, macOS alerts identify the destination that reported the mismatch.
+
+## 0.17.0
+
+- Run `claude-geo-guard set-split-tunnel on` to skip ifconfig.io without reinstalling. The guard still checks claude.ai and api.anthropic.com. Use `claude-geo-guard set-split-tunnel off` to restore the extra check. Run `claude-geo-guard check` to see the results by destination.
+- macOS alerts now identify which destination reported a country or public IP outside your policy and explain why Claude Desktop stayed closed.
+
 ## 0.16.0
 
 - The default timezone setting, `inherit`, now follows the guard’s allowed country for new Claude sessions. Existing installations with `timezone: null` also pick up this change. For countries with several timezones, the guard uses the first entry in system tzdata. Set an explicit IANA timezone to choose another region.

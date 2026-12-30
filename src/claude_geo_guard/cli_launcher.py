@@ -2,8 +2,10 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import termios
 from pathlib import Path
 
 from . import config, settings_manager
@@ -245,6 +247,82 @@ def hook_coverage(paths, args, environ=None):
             raise ValueError(f"managed settings in {path} turn off user hooks, including the guard")
 
 
+# Mouse tracking is a terminal emulator mode, separate from the kernel's tty settings.
+MOUSE_OFF = b"".join(
+    f"\x1b[?{mode}l".encode() for mode in (9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016)
+)
+
+
+def run_cli(binary, args, environment):
+    """Wait for a foreground session so a forced kill cannot leave mouse reporting on."""
+    argv = [str(binary), *args]
+    if (
+        not os.isatty(0)
+        or not (os.isatty(1) or os.isatty(2))
+        or (args and args[0] in NO_SESSION)
+        or any(flag in {"-p", "--print"} for flag, _ in options(args))
+    ):
+        return os.execve(argv[0], argv, environment)
+
+    try:
+        tty = open("/dev/tty", "wb", buffering=0)
+    except OSError:
+        return os.execve(argv[0], argv, environment)
+    with tty:
+        fd = tty.fileno()
+        try:
+            foreground = os.tcgetpgrp(fd) == os.getpgrp()
+            settings = termios.tcgetattr(fd)
+        except (OSError, termios.error):
+            foreground = False
+        if not foreground:
+            return os.execve(argv[0], argv, environment)
+
+        # Stay outside Claude's process tree but in its shell job. Terminal signals
+        # (including Ctrl-Z and foreground resume) reach both processes directly.
+        child = None
+        pending = []
+        handlers = {}
+
+        def handle(sig, frame):
+            # Forwarding a terminal interrupt twice can turn cancellation into exit.
+            if sig in (signal.SIGINT, signal.SIGQUIT):
+                return
+            if child is None:
+                pending.append(sig)
+            else:
+                child.send_signal(sig)
+
+        try:
+            for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM):
+                if signal.getsignal(sig) != signal.SIG_IGN:
+                    handlers[sig] = signal.signal(sig, handle)
+            child = subprocess.Popen(argv, env=environment, close_fds=False, restore_signals=False)
+            for sig in pending:
+                child.send_signal(sig)
+            status = child.wait()
+            if status == -signal.SIGKILL:
+                try:
+                    if os.tcgetpgrp(fd) == os.getpgrp():
+                        tty.write(MOUSE_OFF)
+                        # Darwin marks pending raw input for replay when switching
+                        # to canonical mode. Discard it before returning to the shell.
+                        when = termios.TCSAFLUSH if sys.platform == "darwin" else termios.TCSANOW
+                        termios.tcsetattr(fd, when, settings)
+                except (OSError, termios.error):
+                    pass  # The user may have closed the terminal.
+        finally:
+            for sig, previous in handlers.items():
+                signal.signal(sig, previous)
+    if status < 0:
+        sig = -status
+        if sig != signal.SIGKILL:
+            signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+        return 128 + sig
+    return status
+
+
 def launch(paths, args, explicit=None):
     binary = discover(paths.bin, explicit)
     if not config.load(paths)["enabled"]:
@@ -264,4 +342,4 @@ def launch(paths, args, explicit=None):
         file=sys.stderr,
         flush=True,
     )
-    os.execve(str(binary), [str(binary), *args], environment)
+    return run_cli(binary, args, environment)
