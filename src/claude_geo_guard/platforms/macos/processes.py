@@ -104,19 +104,33 @@ def expand(processes):
     return scan(frozenset(), processes)
 
 
-def interface(process, binaries):
+def _commands(processes):
+    if not processes:
+        return {}
+    pids = ",".join(str(p.pid) for p in processes)
     try:
         result = subprocess.run(
-            ["/bin/ps", "-ww", "-p", str(process.pid), "-o", "command="],
+            ["/bin/ps", "-ww", "-p", pids, "-o", "pid=", "-o", "command="],
             capture_output=True,
             text=True,
             timeout=2,
         )
     except (OSError, subprocess.SubprocessError):
-        return False  # Unknown workers cannot be left sending during a confirmed failure.
+        return {}
     if result.returncode:
+        return {}
+    commands = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 1)
+        if len(fields) == 2 and fields[0].isdigit():
+            commands[int(fields[0])] = fields[1]
+    return commands
+
+
+def interface(process, binaries, command):
+    if not command:
         return False
-    options = dict(re.findall(r"--([\w-]+)=([^\s]+)", result.stdout))
+    options = dict(re.findall(r"--([\w-]+)=([^\s]+)", command))
     kind = options.get("type")
     if process.executable in binaries:
         return kind in {None, "renderer", "gpu-process"}
@@ -131,7 +145,13 @@ def interface(process, binaries):
 
 
 def pause(processes, binaries=frozenset()):
-    return [p for p in expand(processes) if not interface(p, binaries) and send(p, signal.SIGSTOP)]
+    targets = expand(processes)
+    commands = _commands(targets) if binaries else {}
+    return [
+        p
+        for p in targets
+        if not interface(p, binaries, commands.get(p.pid)) and send(p, signal.SIGSTOP)
+    ]
 
 
 def resume(processes):
@@ -139,43 +159,53 @@ def resume(processes):
         send(process, signal.SIGCONT)
 
 
-def connected(processes):
-    failure = None
-    for process in processes:
-        current = inspect(process.pid)
-        if not current or (current.start, current.executable) != (
-            process.start,
-            process.executable,
-        ):
+def _socket_owner(candidates):
+    pids = ",".join(str(pid) for pid in candidates)
+    result = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", "-a", "-p", pids, "-i", "-F", "pnT"],
+        capture_output=True,
+        text=True,
+        timeout=2,
+    )
+    owner = None
+    failed = bool(result.stderr) or result.returncode not in {0, 1}
+    for line in result.stdout.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            owner = candidates.get(int(line[1:]))
+        if not line.startswith("n") or "->" not in line:
             continue
+        remote = line.split("->", 1)[1].rsplit(":", 1)[0].strip("[]")
         try:
-            result = subprocess.run(
-                ["/usr/sbin/lsof", "-nP", "-a", "-p", str(process.pid), "-i", "-F", "nT"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
-        except (OSError, subprocess.SubprocessError) as error:
-            failure = error
+            address = ipaddress.ip_address(remote.split("%", 1)[0])
+        except ValueError:
+            failed = True
             continue
-        if result.stderr or result.returncode not in {0, 1}:
-            failure = OSError("socket inspection unavailable")
-            continue
-        for line in result.stdout.splitlines():
-            if not line.startswith("n") or "->" not in line:
-                continue
-            remote = line.split("->", 1)[1].rsplit(":", 1)[0].strip("[]")
-            try:
-                address = ipaddress.ip_address(remote.split("%", 1)[0])
-            except ValueError:
-                failure = OSError("unrecognized socket address")
-                continue
-            address = getattr(address, "ipv4_mapped", None) or address
-            if not (address.is_loopback or address.is_unspecified or address.is_link_local):
-                return [process]
-    if failure is not None:
-        raise OSError("socket inspection unavailable") from failure
+        address = getattr(address, "ipv4_mapped", None) or address
+        if not (address.is_loopback or address.is_unspecified or address.is_link_local):
+            if owner and inspect(owner.pid) == owner:
+                return [owner]
+            failed = True
+    if failed:
+        raise OSError("socket inspection unavailable")
     return []
+
+
+def connected(processes):
+    candidates = {p.pid: p for p in processes if inspect(p.pid) == p}
+    if not candidates:
+        return []
+    try:
+        return _socket_owner(candidates)
+    except (OSError, subprocess.SubprocessError) as error:
+        # A batch may have failed because a window exited or was inaccessible.
+        # Retry the still-live windows once, keeping the number of calls bounded.
+        survivors = {pid: p for pid, p in candidates.items() if inspect(pid) == p}
+        if survivors and len(candidates) > 1:
+            try:
+                return _socket_owner(survivors)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        raise OSError("socket inspection unavailable") from error
 
 
 def halt(processes, timeout=2):

@@ -11,6 +11,7 @@ import tempfile
 
 from ... import config
 from ...checker import check
+from ...desktop_launcher import LaunchBlocked
 from ...launch_progress import verifying
 from ...timezone import launch_environment, launch_timezone_label
 from . import dialogs, service
@@ -146,14 +147,12 @@ def launch(paths, args):
         if not service.healthy(paths):
             raise ValueError("runtime monitor is inactive")
         verdict = check()
+        if not verdict.allowed:
+            raise LaunchBlocked(verdict.reason, kind="verification", verdict=verdict)
         detail = "\n".join(
             f"IPv{family}: {verdict.countries.get(family, 'unavailable')} · {verdict.ips.get(family, 'unavailable')}"
             for family in sorted(verdict.countries.keys() | verdict.ips.keys())
         )
-        if not verdict.allowed:
-            raise ValueError(
-                f"{verdict.reason}\nAllowed country: {verdict.allowed_country}\n{detail or 'Country and IP unavailable'}"
-            )
         if identify(Path(record["path"])) != record:
             raise ValueError("Claude.app changed; inspect it and rerun installation")
         if not service.healthy(paths):

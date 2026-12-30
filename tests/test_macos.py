@@ -116,27 +116,39 @@ def test_native_cli_only_prerequisites():
 @pytest.mark.parametrize(
     "case", ["allowed", "denied", "inactive", "changed", "stopped", "disabled"]
 )
-def test_guarded_launch(isolated, monkeypatch, case):
+def test_guarded_launch(monkeypatch, case):
+    from claude_geo_guard.config import DEFAULTS
     from claude_geo_guard.platforms.macos import application
-    from claude_geo_guard.checker import Verdict
     from claude_geo_guard.storage import atomic_write, json_bytes
 
-    from claude_geo_guard.config import DEFAULTS
-
+    monkeypatch.setattr(sys, "platform", "darwin")
+    paths = Paths.current()
     atomic_write(
-        isolated.guard_config,
+        paths.guard_config,
         json_bytes(dict(DEFAULTS, enabled=case != "disabled", timezone="Europe/London")),
     )
-    record = {"path": str(isolated.home / "Claude Test.app")}
-    atomic_write(isolated.manifest, json_bytes({"mac_app": record}))
+    record = {"path": str(paths.home / "Claude Test.app")}
+    atomic_write(paths.manifest, json_bytes({"mac_app": record}))
     monkeypatch.setattr(
         application.service, "healthy", Mock(side_effect=[case != "inactive", case != "stopped"])
     )
-    monkeypatch.setattr(
-        application,
-        "check",
-        lambda: Verdict(case != "denied", "policy", {4: "GB"}, "GB", {4: "1.1.1.1"}),
+    verdict = (
+        Verdict(
+            False,
+            "egress outside configured country GB",
+            {4: "NL"},
+            "GB",
+            {4: "192.0.2.1"},
+            observations={
+                "api.anthropic.com": {4: {"country": "GB", "ip": "192.0.2.2"}},
+                "claude.ai": {4: {"country": "GB", "ip": "192.0.2.2"}},
+                "ifconfig.io": {4: {"country": "NL", "ip": "192.0.2.1"}},
+            },
+        )
+        if case == "denied"
+        else Verdict(True, "policy", {4: "GB"}, "GB", {4: "1.1.1.1"})
     )
+    monkeypatch.setattr(application, "check", lambda: verdict)
     monkeypatch.setattr(application, "identify", lambda _: {} if case == "changed" else record)
     monkeypatch.setattr(application.dialogs, "progress_command", lambda _: None)
     launch = Mock()
@@ -145,14 +157,14 @@ def test_guarded_launch(isolated, monkeypatch, case):
     if case == "disabled":
         warning = Mock()
         monkeypatch.setattr(application.dialogs, "present", warning)
-        application.launch(isolated, [])
+        application.launch(paths, [])
         assert "claude-geo-guard enable" in warning.call_args.args[1]
         application.service.healthy.assert_not_called()
         launch.assert_called_once_with(
             ["/usr/bin/open", "-a", record["path"]], check=True, timeout=15
         )
     elif case == "allowed":
-        application.launch(isolated, [])
+        application.launch(paths, [])
         assert (
             "Timezone for new launches: Europe/London"
             in application.dialogs.notify.call_args.args[0]
@@ -164,9 +176,25 @@ def test_guarded_launch(isolated, monkeypatch, case):
             "-a",
             record["path"],
         ]
+    elif case == "denied":
+        from claude_geo_guard import cli
+
+        present = Mock(return_value=True)
+        monkeypatch.setattr(dialogs, "present", present)
+        assert cli.main(["desktop"]) == 2
+        launch.assert_not_called()
+        present.assert_called_once()
+        message = present.call_args.args[1]
+        assert "Claude Desktop launch blocked" in message
+        assert "Allowed country: GB" in message
+        assert "ifconfig.io IPv4: NL · 192.0.2.1" in message
+        assert "api.anthropic.com" not in message
+        assert "Use a connection in the allowed country" in message
+        assert "could not complete" not in message
+        assert "Technical details" not in message
     else:
         with pytest.raises(ValueError):
-            application.launch(isolated, [])
+            application.launch(paths, [])
         launch.assert_not_called()
 
 
@@ -286,7 +314,7 @@ def test_darwin_pause_roles(monkeypatch, kind, keep):
     from claude_geo_guard.platforms.macos import processes
 
     app = processes.Process(42, (1, 2), 1, "/fake/Claude.app/Contents/MacOS/Claude")
-    output = app.executable + (" --type=" + kind if kind else "")
+    output = "42 " + app.executable + (" --type=" + kind if kind else "")
     monkeypatch.setattr(
         processes.subprocess, "run", Mock(return_value=CompletedProcess([], 0, output, ""))
     )
@@ -316,7 +344,7 @@ def test_darwin_socket_selection(monkeypatch, remote, connected):
         "run",
         Mock(
             return_value=CompletedProcess(
-                [], 0, "n127.0.0.1:1234->" + remote + "\nTST=ESTABLISHED\n", ""
+                [], 0, "p42\nn127.0.0.1:1234->" + remote + "\nTST=ESTABLISHED\n", ""
             )
         ),
     )
@@ -547,8 +575,54 @@ def test_darwin_checks_other_windows_after_inspection_failure(monkeypatch):
         Mock(
             side_effect=[
                 OSError("inspection unavailable"),
-                CompletedProcess([], 0, "n127.0.0.1:123->192.0.2.1:443\n", ""),
+                CompletedProcess([], 0, "p43\nn127.0.0.1:123->192.0.2.1:443\n", ""),
             ]
         ),
     )
     assert processes.connected([a, b]) == [b]
+
+
+@pytest.mark.parametrize("country,allowed_ips", [("NL", []), ("GB", ["8.8.8.8"])])
+def test_mismatch_is_named_even_when_another_provider_times_out(monkeypatch, country, allowed_ips):
+    from claude_geo_guard import checker, config
+
+    def query(family, host, patient):
+        if host is None:
+            raise checker.ProviderFailure("timeout", transient=True)
+        if host == "claude.ai":
+            return checker.Egress(country, "1.1.1.1")
+        return checker.Egress("GB", "8.8.8.8")
+
+    monkeypatch.setattr(checker, "query", query)
+    monkeypatch.setattr(config, "load", lambda: dict(config.DEFAULTS, allowed_ips=allowed_ips))
+    verdict = checker.check(routes=lambda: networking.NetworkState((4,), ("vpn",)), environ={})
+    assert not verdict.allowed and not verdict.transient
+    assert "ifconfig.io" in verdict.errors[4]
+    error = desktop_launcher.LaunchBlocked(verdict.reason, kind="verification", verdict=verdict)
+    for runtime in (False, True):
+        message = dialogs.describe(error, runtime=runtime)
+        assert f"claude.ai IPv4: {country} · 1.1.1.1" in message
+        assert "api.anthropic.com" not in message
+        assert "could not verify" not in message
+
+
+def test_darwin_batches_process_and_socket_checks(monkeypatch):
+    from claude_geo_guard.platforms.macos import processes
+
+    path = "/fake/Claude.app/Contents/MacOS/Claude"
+    windows = [processes.Process(pid, (1, 0), 1, path) for pid in range(42, 62)]
+    worker = processes.Process(62, (1, 0), 42, path)
+    targets = [*windows, worker]
+    monkeypatch.setattr(processes, "inspect", {p.pid: p for p in targets}.get)
+    monkeypatch.setattr(processes, "expand", lambda ps: ps)
+    monkeypatch.setattr(processes, "send", Mock(return_value=True))
+    commands = "".join(f"{p.pid} {path} --type=renderer\n" for p in windows)
+    commands += f"62 {path} --type=utility\n"
+    sockets = "p42\nn127.0.0.1:123->127.0.0.1:456\np61\nn10.0.0.1:123->192.0.2.1:443\n"
+    run = Mock(side_effect=[CompletedProcess([], 0, output, "") for output in (commands, sockets)])
+    monkeypatch.setattr(processes.subprocess, "run", run)
+    assert processes.pause(targets, {path}) == [worker]
+    assert processes.connected(windows) == [windows[-1]]
+    assert run.call_count == 2
+    assert processes.connected([]) == []
+    assert run.call_count == 2

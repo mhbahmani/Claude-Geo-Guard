@@ -21,6 +21,7 @@ def describe(error, *, runtime=False):
     explanation = "The guard could not complete its launch checks."
     next_step = "Check your connection, then open Claude again."
     facts = []
+    country_failure = ip_failure = False
 
     verdict = getattr(error, "verdict", None)
     if verdict is not None:
@@ -30,25 +31,38 @@ def describe(error, *, runtime=False):
             if runtime
             else "The guard could not verify the connection, so Claude stayed closed."
         )
-        if verdict.reason.startswith("egress outside configured country "):
+        country_failure = verdict.reason.startswith("egress outside configured country ")
+        ip_failure = "does not match configured allowed_ips" in verdict.reason
+        if country_failure:
             explanation = "The connection does not match the allowed country, so Claude " + (
                 "was closed." if runtime else "stayed closed."
             )
             next_step = "Use a connection in the allowed country, then open Claude again."
-        elif "does not match configured allowed_ips" in verdict.reason:
+        elif ip_failure:
             explanation = "The public IP is not allowed, so Claude " + (
                 "was closed." if runtime else "stayed closed."
             )
             next_step = "Check the connection and allowed_ips setting, then open Claude again."
+        if (country_failure or ip_failure) and not runtime:
+            heading = "Claude Desktop launch blocked"
         if verdict.allowed_country:
             facts.append(f"Allowed country: {verdict.allowed_country}")
-        facts.extend(_egress_lines(verdict))
+        mismatches = [
+            f"{host} IPv{family}: {result['country']} · {result['ip']}"
+            for host, group in sorted(verdict.observations.items())
+            for family, result in sorted(group.items())
+            if (country_failure and result["country"] != verdict.allowed_country)
+            or (ip_failure and result["ip"] not in verdict.allowed_ips)
+        ]
+        facts.extend(mismatches or _egress_lines(verdict))
         facts.append(f"IP filter: {'Enabled' if verdict.allowed_ips else 'Off'}")
 
     sections = [heading, explanation]
     if facts:
         sections.append("\n".join(facts))
-    sections.extend((next_step, f"Technical details: {error}"))
+    sections.append(next_step)
+    if not (country_failure or ip_failure):
+        sections.append(f"Technical details: {error}")
     return "\n\n".join(sections)
 
 
