@@ -56,7 +56,7 @@ Settings live in `~/.config/claude-geo-guard/config.json` (`$XDG_CONFIG_HOME/cla
 | `enabled` | `true` | Turns protection on or off. Prefer `claude-geo-guard enable` / `disable`. | Next launch, hook or monitor cycle |
 | `allowed_country` | `"GB"` | ISO country code every check must report. Or run `claude-geo-guard set-country CODE`. | Next check |
 | `allowed_ips` | `[]` | Exact public IPv4/IPv6 addresses that must also match; `[]` disables IP matching. | Next check |
-| `split_tunnel` | `false` | Skips the ifconfig.io probe and checks only the Claude endpoints. | Next check |
+| `split_tunnel` | `false` | Run `claude-geo-guard set-split-tunnel on` to check only the Claude endpoints. Use `off` to include ifconfig.io. | Next check |
 | `timezone` | `null` | IANA timezone such as `"Europe/London"` for Claude processes; `null` selects a timezone for the allowed country. Or run `claude-geo-guard set-timezone ZONE`. | Quit and reopen Claude Desktop; start a new `claude` session |
 | `interval` | `15` | Seconds between monitor checks, 5 to 300. | After the current wait |
 | `grace` | `5` | Legacy setting retained for compatibility (0 to 30); runtime pause/closure ignores it. | Next closure |
