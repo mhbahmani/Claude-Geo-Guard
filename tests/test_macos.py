@@ -288,3 +288,27 @@ def test_launchagent_stop_waits_until_job_is_unregistered(monkeypatch):
 
     launchctl.assert_called_once_with("bootout", service.domain() + "/" + service.LABEL)
     delay.assert_called_once_with(0.1)
+
+
+@pytest.mark.parametrize("country,allowed_ips", [("NL", []), ("GB", ["8.8.8.8"])])
+def test_mismatch_is_named_even_when_another_provider_times_out(monkeypatch, country, allowed_ips):
+    from claude_geo_guard import checker, config
+
+    def query(family, host, patient):
+        if host is None:
+            raise checker.ProviderFailure("timeout", transient=True)
+        if host == "claude.ai":
+            return checker.Egress(country, "1.1.1.1")
+        return checker.Egress("GB", "8.8.8.8")
+
+    monkeypatch.setattr(checker, "query", query)
+    monkeypatch.setattr(config, "load", lambda: dict(config.DEFAULTS, allowed_ips=allowed_ips))
+    verdict = checker.check(routes=lambda: networking.NetworkState((4,), ("vpn",)), environ={})
+    assert not verdict.allowed and not verdict.transient
+    assert "ifconfig.io" in verdict.errors[4]
+    error = desktop_launcher.LaunchBlocked(verdict.reason, kind="verification", verdict=verdict)
+    for runtime in (False, True):
+        message = dialogs.describe(error, runtime=runtime)
+        assert f"claude.ai IPv4: {country} · 1.1.1.1" in message
+        assert "api.anthropic.com" not in message
+        assert "could not verify" not in message

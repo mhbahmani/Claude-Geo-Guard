@@ -63,13 +63,12 @@ class Quarantine:
     def expired(self):
         return self.active and time.monotonic() - self.since >= self.limit
 
-    def engage(self, processes, binaries, verdict, adopted=()):
+    def engage(self, processes, binaries, verdict):
         first = not self.active
         if first:
             self.since = time.monotonic()
         self.verdict, self.binaries = verdict, frozenset(binaries)
         self.targets = list(processes)
-        self.frozen.update({(p.pid, p.start): p for p in adopted})
         self.maintain(rescan=False, announce=not first)
         if first:
             _log(

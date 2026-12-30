@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .checker import DEADLINE_SECONDS
+from .checker import DEADLINE_SECONDS, POLICY_CHANGED
 from .storage import lock
 
 HOOK_SECONDS = 15
@@ -39,6 +39,9 @@ def message(verdict):
 
 
 def store(paths, verdict, seconds):
+    if verdict.reason == POLICY_CHANGED:
+        clear(paths)
+        return
     kind = state(verdict)
     expires = int(time.time()) + (0 if kind == "deny" else seconds)
     text = " ".join(message(verdict).split()) if kind == "deny" else ""

@@ -148,8 +148,6 @@ def test_monitor_publishes_until_the_next_check_and_clears_on_route_change(isola
         {"/opt/claude"},
         checker=lambda: ALLOWED,
         scanner=lambda binaries, previous: [APP],
-        pauser=lambda found, binaries=(): [],
-        resumer=lambda paused: None,
         killer=Mock(),
         notifier=Mock(),
         connectivity=connectivity,
@@ -223,3 +221,9 @@ def test_general_egress_alone_cannot_verify_claude(isolated, monkeypatch):
         routes=lambda: SimpleNamespace(families=(4,), fingerprint="test"), environ={}
     )
     assert not result.allowed and result.transient
+
+
+def test_policy_change_cannot_publish_an_obsolete_result(isolated):
+    stale = Verdict(False, checker.POLICY_CHANGED, {})
+    verdict_cache.store(isolated, stale, 15)
+    assert not isolated.verdict.exists()

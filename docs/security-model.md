@@ -17,7 +17,7 @@ Running applications stay open when verification fails only because of transient
 
 On Linux, a hard failure pauses Claude rather than closing it. Processes that can reach the network are stopped with SIGSTOP: the Chromium network service, the embedded Claude Code, tool and helper processes. The main, renderer and GPU processes keep drawing the window. Chromium renderers cannot open sockets themselves. The main process can, so while paused the monitor checks the window processes' sockets every two seconds and stops them too if one holds a non-local connection. Only a passing check resumes Claude. After the pause limit, the scope is frozen as a whole, killed with `cgroup.kill`, and its emptiness is confirmed. No grace period lets Claude send while it is closing.
 
-Detected route changes pause the same processes while the monitor checks the new network. They resume after successful verification or a transient failure.
+Routing changes trigger an early check. They cannot pause or resume Claude on their own.
 
 The enforcement point is the moment processes are stopped. Data already handed to the kernel, and requests already sent, cannot be recalled, and Anthropic's servers may keep processing them. A window process that connects while paused can send for up to two seconds before it is stopped. This is process control, not a network firewall.
 

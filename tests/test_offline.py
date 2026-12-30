@@ -29,8 +29,6 @@ def same(fingerprint):
 def run_tick(verdicts, connectivity, **kwargs):
     killer = Mock()
     sequence = iter(verdicts)
-    kwargs.setdefault("pauser", Mock(side_effect=lambda found, binaries=(): list(found)))
-    kwargs.setdefault("resumer", Mock())
     result = monitor.tick(
         {"/opt/claude"},
         checker=lambda: next(sequence),
@@ -161,42 +159,43 @@ def test_mismatch_closes_claude_even_while_offline():
     killer.assert_called_once()
 
 
-def test_without_connectivity_a_timeout_still_closes():
+def test_without_connectivity_a_timeout_preserves_sessions():
     _, killer, _ = run_tick([TIMEOUT], None)
-    killer.assert_called_once()
+    killer.assert_not_called()
 
 
-def test_network_change_pauses_until_verified():
+def test_network_change_only_triggers_verification():
     connectivity = monitor.Connectivity(routes=same("cafe"))
     connectivity.allowed(ALLOWED)
     verified = Verdict(True, "verified", {4: "GB"}, "GB", fingerprint="cafe")
-    _, killer, calls = run_tick([TIMEOUT, verified], connectivity, check_due=False)
-    calls["pauser"].assert_called_once_with([APP], {"/opt/claude"})
-    calls["resumer"].assert_called_once_with([APP])
-    assert not killer.called and connectivity.known == {"cafe"}
-    # The verified network does not pause again, and an unscheduled event does no check.
-    result, _, calls = run_tick([], connectivity, check_due=False)
-    assert result == [APP] and not calls["pauser"].called
+    quarantine = Mock(active=False)
+    _, killer, _ = run_tick([TIMEOUT], connectivity, check_due=False, quarantine=quarantine)
+    assert not killer.called and not quarantine.mock_calls
+    run_tick([verified], connectivity, check_due=False)
+    assert connectivity.known == {"cafe"}
+    run_tick([], connectivity, check_due=False)
 
 
-def test_network_change_to_wrong_country_closes_while_paused():
+def test_route_change_does_not_release_an_existing_pause():
     connectivity = monitor.Connectivity(routes=same("proxy"))
     connectivity.allowed(ALLOWED)
-    _, killer, calls = run_tick([MISMATCH], connectivity, check_due=False)
-    calls["pauser"].assert_called_once()
-    killer.assert_called_once()
-    calls["resumer"].assert_called_once()
+    quarantine = Mock(active=True)
+    for result in [MISMATCH, TIMEOUT, ALLOWED]:
+        run_tick([result], connectivity, check_due=False, quarantine=quarantine)
+        if result is not ALLOWED:
+            quarantine.release.assert_not_called()
+    quarantine.engage.assert_called_once()
+    quarantine.release.assert_called_once_with("verified")
 
 
-def test_unreachable_new_network_is_tolerated_after_paused_rechecks():
+def test_unreachable_new_network_is_tolerated_after_rechecks():
     connectivity = monitor.Connectivity(routes=same("jungle"))
     connectivity.allowed(ALLOWED)
-    _, killer, calls = run_tick([TIMEOUT] * 3, connectivity, check_due=False)
-    assert not killer.called and connectivity.offline
-    assert "jungle" in connectivity.known
-    calls["resumer"].assert_called_once()
-    _, _, calls = run_tick([], connectivity, check_due=False)
-    assert not calls["pauser"].called
+    for _ in range(3):
+        _, killer, _ = run_tick([TIMEOUT], connectivity, check_due=False)
+        killer.assert_not_called()
+    assert connectivity.offline and "jungle" in connectivity.known
+    run_tick([], connectivity, check_due=False)
 
 
 def test_blocked_network_has_a_stable_fingerprint():
@@ -261,3 +260,56 @@ def test_route_watcher_wakes_the_monitor(environment):
     watcher.thread.join(timeout=5)
     watcher.close()
     assert events == [1]
+
+
+@pytest.mark.parametrize("country", [None, "GB", "FR"])
+def test_route_timeout_preserves_sessions_unless_mismatch(country):
+    timeout = subprocess.TimeoutExpired("route", 2)
+    routes = Mock(side_effect=[NetworkState((4,), "same"), timeout] if country else [timeout])
+    request = Mock(return_value=Egress(country, "1.1.1.1"))
+    verdict = check(routes=routes, request=request, environ={})
+    assert not verdict.allowed
+    assert verdict.transient == (country != "FR")
+    if country is None:
+        request.assert_not_called()
+    _, killer, _ = run_tick([verdict], monitor.Connectivity(routes=same("home")))
+    assert killer.called == (country == "FR")
+
+
+def test_monitor_rechecks_new_policy_before_acting(isolated, monkeypatch):
+    from claude_geo_guard import checker, installer
+    from claude_geo_guard.storage import atomic_write, json_bytes
+
+    atomic_write(isolated.guard_config, json_bytes(config.DEFAULTS))
+    atomic_write(isolated.manifest, json_bytes({"schema": 2}))
+
+    def query(family, host, patient):
+        if host is None:
+            installer.set_split_tunnel(isolated, True)
+            return Egress("NL", "1.1.1.1")
+        return Egress("GB", "8.8.8.8")
+
+    monkeypatch.setattr(checker, "query", query)
+    shared = []
+    killer, notify = Mock(), Mock()
+    monitor.tick(
+        set(),
+        scanner=lambda *_: [APP],
+        checker=lambda: check(routes=same("home"), environ={}),
+        killer=killer,
+        notifier=notify,
+        share=shared.append,
+    )
+    assert len(shared) == 2 and shared[0] is None
+    assert shared[1].allowed and set(shared[1].observations) == set(checker.TRACE_HOSTS)
+    killer.assert_not_called()
+    notify.assert_not_called()
+
+
+def test_repeated_policy_edits_never_release_a_pause():
+    from claude_geo_guard.checker import POLICY_CHANGED
+
+    stale = Verdict(False, POLICY_CHANGED, {})
+    held, shared = Mock(active=True), []
+    _, killer, _ = run_tick([stale, stale], None, quarantine=held, share=shared.append)
+    assert shared == [None] and not held.mock_calls and not killer.called
