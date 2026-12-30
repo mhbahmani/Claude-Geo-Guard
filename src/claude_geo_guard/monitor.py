@@ -6,7 +6,7 @@ import threading
 import time
 
 from . import config, executables, health, verdict_cache
-from .checker import Verdict, check
+from .checker import POLICY_CHANGED, Verdict, check
 from .desktop_launcher import LaunchBlocked
 from .platforms import backend
 from .platforms import Unroutable, scan, snapshot, terminate, watch
@@ -165,12 +165,28 @@ def tick(
     if moved and share is not None:
         share(None)  # Hooks must not reuse a verdict from the previous network.
     verdict = checker()
+    if verdict.reason == POLICY_CHANGED:
+        # Discard the superseded result. Bound retries during consecutive edits.
+        if share is not None:
+            share(None)
+        verdict = checker()
+        if verdict.reason == POLICY_CHANGED:
+            return processes
     if quarantine is not None and quarantine.active:
         processes = scanner(binaries, processes)
         if quarantine.finish_if_exited(processes):
             return []
+    was_paused = quarantine is not None and quarantine.active
+
+    def resume():
+        quarantine.release("verified", verified_country=verdict.allowed_country)
+
     if share is not None and (verdict.allowed or verdict.transient):
-        share(verdict)
+        # Keep the freshness check and resume in the same critical section.
+        decision = share(verdict, resume) if verdict.allowed and was_paused else share(verdict)
+        if verdict.allowed and decision in ("deny", "retry"):
+            _log("verification_superseded")
+            return processes
     LOG.info(
         json.dumps(
             {
@@ -185,9 +201,8 @@ def tick(
         )
     )
     if verdict.allowed:
-        was_paused = quarantine is not None and quarantine.active
-        if quarantine is not None:
-            quarantine.release("verified")
+        if was_paused and share is None:
+            resume()
         if connectivity is not None and connectivity.allowed(verdict) and not was_paused:
             _log("connection_restored")
             connectivity.tell(ONLINE_MESSAGE)
@@ -373,22 +388,36 @@ def _announcer():
     return announce
 
 
+def _invalidate(paths):
+    try:
+        verdict_cache.invalidate_route(paths)
+    except OSError as error:
+        verdict_cache.clear(paths)
+        _log("verdict_unwritable", logging.WARNING, error_type=type(error).__name__)
+
+
 def _sharer(paths, interval):
     """Publishes each verdict to hooks until the next check is due."""
 
     started_ns = time.time_ns()
 
-    def share(verdict):
+    def share(verdict, on_allow=None):
+        nonlocal started_ns
+        if verdict is None:
+            _invalidate(paths)
+            started_ns = time.time_ns()
+            return None
         try:
-            if verdict is None:
-                verdict_cache.clear(paths)
-            else:
-                with lock(paths.verdict.with_name("verdict.lock")):
-                    verdict_cache.store(
-                        paths, verdict, interval + verdict_cache.MONITOR_SLACK_SECONDS, started_ns
-                    )
+            with lock(paths.verdict.with_name("verdict.lock")):
+                decision = verdict_cache.store(
+                    paths, verdict, interval + verdict_cache.MONITOR_SLACK_SECONDS, started_ns
+                )
+                if decision == "allow" and on_allow is not None:
+                    on_allow()
+                return decision
         except OSError as error:
-            _log("verdict_unwritable", logging.WARNING, error_type=type(error).__name__)
+            _log("verdict_update_failed", logging.WARNING, error_type=type(error).__name__)
+            return "retry"
 
     return share
 
@@ -423,7 +452,13 @@ def run(paths, interval=None, grace=None, pause_limit=None):
         signal.signal(sig, wake.halt)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     alerts = RuntimeAlerts(stop)
-    routes = RouteWatch(wake.poke)
+
+    def route_changed():
+        # Hooks can be the only consumers, even while Desktop is closed.
+        _invalidate(paths)
+        wake.poke()
+
+    routes = RouteWatch(route_changed)
     quarantine = None
     hints = None
 

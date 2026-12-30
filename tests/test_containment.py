@@ -468,3 +468,70 @@ def test_route_wakeup_cannot_starve_pause_maintenance():
     before = len(adapter.paused)
     assert monitor._rest(wake, 30, held)
     assert len(adapter.paused) == before + 1
+
+
+def test_newer_hook_failure_prevents_desktop_resume(isolated):
+    from claude_geo_guard import config, verdict_cache
+    from claude_geo_guard.storage import atomic_write, json_bytes
+
+    atomic_write(isolated.guard_config, json_bytes(config.DEFAULTS))
+    adapter, announce = FakeAdapter(), Mock()
+    held = Quarantine(announce=announce, adapter=adapter)
+    held.engage([adapter.app], {adapter.app.executable}, MISMATCH)
+    verdict_cache.store(isolated, MISMATCH, 15)
+
+    def stale_pass():
+        verdict_cache.store(isolated, MISMATCH, 15)
+        return ALLOWED
+
+    for probe in (stale_pass, lambda: ALLOWED):
+        monitor.tick(
+            {adapter.app.executable},
+            scanner=adapter.scan,
+            checker=probe,
+            quarantine=held,
+            share=monitor._sharer(isolated, 15),
+        )
+        if probe is stale_pass:
+            assert held.active and not adapter.resumed and announce.call_count == 1
+            assert verdict_cache.read(isolated).state == "deny"
+    assert not held.active and adapter.resumed == [[adapter.helper]]
+    assert verdict_cache.read(isolated).state == "allow"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_recovered_pause_notifies_on_closure(tmp_path, legacy):
+    import json
+
+    adapter, notify = FakeAdapter(), Mock()
+    first = Quarantine(tmp_path / "pause.json", adapter=adapter, limit=0)
+    failure = Verdict(False, MISMATCH.reason, {4: "FR"}, "GB", {4: "1.1.1.1"}, ["8.8.8.8"])
+    first.engage([adapter.app], {adapter.app.executable}, failure)
+    raw = first.state.read_text()
+    assert "1.1.1.1" not in raw and "8.8.8.8" not in raw
+    if legacy:
+        data = json.loads(raw)
+        for key in ("reason", "allowed_country", "countries"):
+            del data[key]
+        first.state.write_text(json.dumps(data))
+    second = Quarantine(first.state, adapter=adapter, limit=0)
+    second.recover({adapter.app.executable})
+    assert second.expired()
+    second.close(notify)
+    notify.assert_called_once()
+    if not legacy:
+        assert notify.call_args.args[0] == MISMATCH
+    assert not second.active
+
+
+def test_resume_notification_uses_new_country():
+    adapter, announce = FakeAdapter(), Mock()
+    held = Quarantine(announce=announce, adapter=adapter)
+    held.engage([adapter.app], {adapter.app.executable}, MISMATCH)
+    monitor.tick(
+        {adapter.app.executable},
+        scanner=adapter.scan,
+        checker=lambda: Verdict(True, "verified", {4: "DE"}, "DE"),
+        quarantine=held,
+    )
+    assert announce.call_args.args[0] == "Connection verified in DE. Claude resumed."

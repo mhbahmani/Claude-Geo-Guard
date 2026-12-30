@@ -256,3 +256,58 @@ def test_route_watcher_wakes_the_monitor(environment):
     watcher.thread.join(timeout=5)
     watcher.close()
     assert events == [1]
+
+
+@pytest.mark.parametrize("country", [None, "GB", "FR"])
+def test_route_timeout_preserves_sessions_unless_mismatch(country):
+    timeout = subprocess.TimeoutExpired("route", 2)
+    routes = Mock(side_effect=[NetworkState((4,), "same"), timeout] if country else [timeout])
+    request = Mock(return_value=Egress(country, "1.1.1.1"))
+    verdict = check(routes=routes, request=request, environ={})
+    assert not verdict.allowed
+    assert verdict.transient == (country != "FR")
+    if country is None:
+        request.assert_not_called()
+    _, killer = run_tick([verdict], monitor.Connectivity(routes=same("home")))
+    assert killer.called == (country == "FR")
+
+
+def test_monitor_rechecks_new_policy_before_acting(isolated, monkeypatch):
+    from claude_geo_guard import checker, installer
+    from claude_geo_guard.storage import atomic_write, json_bytes
+
+    atomic_write(isolated.guard_config, json_bytes(config.DEFAULTS))
+    atomic_write(isolated.manifest, json_bytes({"schema": 2}))
+
+    def query(family, host, patient):
+        if host is None:
+            installer.set_split_tunnel(isolated, True)
+            return Egress("NL", "1.1.1.1")
+        return Egress("GB", "8.8.8.8")
+
+    monkeypatch.setattr(checker, "query", query)
+    shared = []
+    killer, notify = Mock(), Mock()
+    monitor.tick(
+        set(),
+        scanner=lambda *_: [APP],
+        checker=lambda: check(routes=same("home"), environ={}),
+        killer=killer,
+        notifier=notify,
+        share=shared.append,
+    )
+    assert len(shared) == 2 and shared[0] is None
+    assert shared[1].allowed and set(shared[1].observations) == set(checker.TRACE_HOSTS)
+    killer.assert_not_called()
+    notify.assert_not_called()
+
+
+def test_repeated_policy_edits_never_release_a_pause():
+    from claude_geo_guard.checker import POLICY_CHANGED
+
+    stale = Verdict(False, POLICY_CHANGED, {})
+    held, shared = Mock(active=True, finish_if_exited=Mock(return_value=False)), []
+    _, killer = run_tick([stale, stale], None, quarantine=held, share=shared.append)
+    assert shared == [None] and not killer.called
+    held.release.assert_not_called()
+    held.engage.assert_not_called()

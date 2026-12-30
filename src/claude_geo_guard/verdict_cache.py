@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import config
-from .checker import DEADLINE_SECONDS
+from .checker import DEADLINE_SECONDS, POLICY_CHANGED
 from .storage import lock
 
 HOOK_SECONDS = 15
@@ -31,25 +31,27 @@ def state(verdict):
 
 
 def store(paths, verdict, seconds, started_ns=None):
+    if verdict.reason == POLICY_CHANGED:
+        return "retry"
     kind = state(verdict)
     if kind == "deny":
         if not paths.verdict_hold.exists():
             _write(paths.verdict_hold, "hold\n")
-    elif kind == "allow" and started_ns is not None:
+    elif started_ns is not None:
         for source in (paths.guard_config, HOSTS):
             try:
                 if source.stat().st_mtime_ns >= started_ns:
-                    return "deny"
+                    return "deny" if paths.verdict_hold.exists() else "retry"
             except OSError:
-                return "deny"
-        try:
-            if paths.verdict_hold.stat().st_mtime_ns >= started_ns:
-                return "deny"  # This check predates the incident it would clear.
-            if paths.verdict.stat().st_mtime_ns >= started_ns:
-                return "deny"  # A more recent check still found the incident active.
-        except FileNotFoundError:
-            pass
-    elif kind == "unverified" and paths.verdict_hold.exists():
+                return "deny" if paths.verdict_hold.exists() else "retry"
+        # A newer incident or routing event supersedes this in-flight check.
+        for source in (paths.verdict_hold, paths.verdict):
+            try:
+                if source.stat().st_mtime_ns >= started_ns:
+                    return "deny" if paths.verdict_hold.exists() else "retry"
+            except FileNotFoundError:
+                continue
+    if kind == "unverified" and paths.verdict_hold.exists():
         kind = "deny"
     if kind == "deny":
         seconds = min(seconds, HOOK_SECONDS)
@@ -58,6 +60,12 @@ def store(paths, verdict, seconds, started_ns=None):
     if kind == "allow":
         paths.verdict_hold.unlink(missing_ok=True)
     return kind
+
+
+def invalidate_route(paths):
+    """Invalidate the shell fast path and supersede probes already in flight."""
+    with lock(paths.verdict.with_name("verdict.lock")):
+        _write(paths.verdict, "0 invalidated\n")
 
 
 def clear(paths):
@@ -155,7 +163,7 @@ def current(paths, checker, environ=None):
         try:
             with lock(paths.verdict.with_name("verdict.lock")):
                 decision = store(paths, verdict, HOOK_SECONDS, checked_ns)
-                if decision != "deny" and read(paths) is None:
+                if decision in ("allow", "unverified") and read(paths) is None:
                     return "deny"  # Policy or hosts changed during this check.
                 return decision
         except OSError:

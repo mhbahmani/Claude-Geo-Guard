@@ -13,6 +13,7 @@ from .platforms import RouteInspectionError, Unroutable, snapshot
 from . import config, dns_guard
 from .policy import COUNTRIES, normalize_country
 
+POLICY_CHANGED = "country or IP policy changed during verification; retry"
 TRACE_HOSTS = ("claude.ai", "api.anthropic.com")
 ENDPOINT = "https://ifconfig.io/all.json"
 # curl exits for DNS failure, a dropped connection or timeout: no evidence about the country.
@@ -290,6 +291,8 @@ def check(*, routes=snapshot, request=None, environ=None, allowed_country=None) 
             return verdict(False, f"network unavailable: {error}", transient=True)
         except RouteInspectionError as error:
             return verdict(False, str(error), transient=True)
+        except (subprocess.TimeoutExpired, TimeoutError):
+            return verdict(False, "route inspection timed out", transient=True)
         if not before.families:
             return verdict(False, "no usable public routes", transient=True)
         hosts = [*TRACE_HOSTS] if preferences["split_tunnel"] else [*TRACE_HOSTS, None]
@@ -380,34 +383,39 @@ def check(*, routes=snapshot, request=None, environ=None, allowed_country=None) 
             and all(failure_transient[key] for key in failures)
             and set(before.families) <= verified
         )
-        if errors and not partial:
-            return verdict(
-                False,
-                "verification failed: " + "; ".join(errors.values()),
-                transient=not mismatch and all(failure_transient[key] for key in failures),
-            )
-        dns_guard.check_hosts()
-        try:
-            after = routes()
-        except Unroutable:
-            after = None
-        except RouteInspectionError as error:
-            return verdict(False, str(error), transient=not mismatch)
-        if before != after:
-            return verdict(False, "network changed during verification", transient=not mismatch)
+        route_error = None
+        if not errors or partial:
+            dns_guard.check_hosts()
+            try:
+                if before != routes():
+                    route_error = "network changed during verification"
+            except Unroutable:
+                route_error = "network changed during verification"
+            except RouteInspectionError as error:
+                route_error = str(error)
+            except (subprocess.TimeoutExpired, TimeoutError):
+                route_error = "route inspection timed out"
         current = config.load()
         if (
             (allowed_country is None and current["allowed_country"] != target)
             or current["allowed_ips"] != allowed_ips
             or current["split_tunnel"] != preferences["split_tunnel"]
         ):
-            return verdict(False, "country or IP policy changed during verification; retry")
+            return Verdict(False, POLICY_CHANGED, {})
+        if route_error:
+            return verdict(False, route_error, transient=not mismatch)
         if any(o["country"] != target for group in observations.values() for o in group.values()):
             return verdict(False, f"egress outside configured country {target}")
         if allowed_ips and any(
             o["ip"] not in allowed_ips for group in observations.values() for o in group.values()
         ):
             return verdict(False, "public IP does not match configured allowed_ips")
+        if errors and not partial:
+            return verdict(
+                False,
+                "verification failed: " + "; ".join(errors.values()),
+                transient=not mismatch and all(failure_transient[key] for key in failures),
+            )
         return verdict(
             True,
             f"all usable address families verified {target}"

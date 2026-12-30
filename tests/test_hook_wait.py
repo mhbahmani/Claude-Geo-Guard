@@ -269,3 +269,83 @@ def test_monitor_can_publish_while_a_hook_probes(isolated):
             finish.set()
         assert hook.result(timeout=2) == "deny"
         assert isolated.verdict_hold.exists()
+
+
+def test_route_event_invalidates_cli_only_cache_without_probing(isolated, monkeypatch):
+    from types import SimpleNamespace
+
+    prepare(isolated)
+    wake = monitor.Wake()
+    monkeypatch.setattr(monitor, "Wake", lambda: wake)
+    monkeypatch.setattr(monitor.signal, "signal", Mock())
+    monkeypatch.setattr(
+        monitor, "Coverage", lambda _: SimpleNamespace(binaries=set(), refresh=lambda: None)
+    )
+    probe = Mock(return_value=PASS)
+    monkeypatch.setattr(monitor, "check", probe)
+    callbacks = []
+    monkeypatch.setattr(monitor, "RouteWatch", lambda fn: callbacks.append(fn) or Mock())
+    original_tick = monitor.tick
+    monkeypatch.setattr(
+        monitor, "tick", lambda *a, **kw: original_tick(*a, **kw, scanner=lambda *_: [])
+    )
+
+    def rest(*args):
+        verdict_cache.store(isolated, PASS, 15)
+        old = monitor._sharer(isolated, 15)
+        callbacks[0]()
+        assert old(PASS) == "retry"
+        assert verdict_cache.read(isolated) is None
+        assert verdict_cache.current(isolated, lambda: FAIL, {}) == "deny"
+        assert isolated.verdict_hold.exists()
+        callbacks[0]()
+        assert isolated.verdict_hold.exists()
+        wake.halt()
+        return False
+
+    monkeypatch.setattr(monitor, "_rest", rest)
+    monitor.run(isolated)
+    probe.assert_not_called()
+
+
+def test_policy_change_retries_hook_without_latching(isolated, monkeypatch):
+    from claude_geo_guard.checker import POLICY_CHANGED
+
+    prepare(isolated)
+    hint = Mock()
+    monkeypatch.setattr(hook_wait, "hint", hint)
+    probe = Mock(side_effect=[Verdict(False, POLICY_CHANGED, {}), PASS])
+    hook_wait.wait(isolated, probe, sleep=Mock())
+    assert probe.call_count == 2 and not isolated.verdict_hold.exists()
+    hint.assert_not_called()
+
+
+def test_cached_hold_wakes_on_replacement_without_polling(isolated, monkeypatch):
+    prepare(isolated)
+    verdict_cache.store(isolated, FAIL, 15)
+    started = threading.Event()
+    watch = hook_wait._watch
+    checks = []
+
+    def observed(files, stack):
+        block = watch(files, stack)
+
+        def wait_once(timeout):
+            checks.append(timeout)
+            started.set()
+            block(timeout)
+
+        return wait_once
+
+    monkeypatch.setattr(hook_wait, "_watch", observed)
+    probe = Mock(return_value=FAIL)
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(hook_wait.wait, isolated, probe)
+        try:
+            assert started.wait(3)
+            assert not pending.done()
+        finally:
+            verdict_cache.store(isolated, PASS, 15)
+        pending.result(timeout=3)
+    assert len(checks) == 1 and checks[0] > 1
+    probe.assert_not_called()

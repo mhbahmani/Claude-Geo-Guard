@@ -5,6 +5,7 @@ import logging
 import math
 import time
 
+from .checker import Verdict
 from .platforms import backend
 from .storage import atomic_write, json_bytes, read
 
@@ -159,7 +160,7 @@ class Quarantine:
         current = self.adapter.inspect(process.pid)
         return current is not None and current.start == process.start
 
-    def release(self, reason, announce=True):
+    def release(self, reason, announce=True, *, verified_country=None):
         if not self.active:
             return
         self.adapter.resume(list(self.frozen.values()))
@@ -170,7 +171,7 @@ class Quarantine:
             paused_seconds=round(time.monotonic() - self.since, 1),
         )
         if announce:
-            target = (self.verdict and self.verdict.allowed_country) or "your allowed country"
+            target = verified_country or "your allowed country"
             self.announce(f"Connection verified in {target}. Claude resumed.")
         self._clear()
 
@@ -216,6 +217,10 @@ class Quarantine:
                 json_bytes(
                     {
                         "frozen": identities,
+                        # Restore the alert without persisting public IPs or the allowlist.
+                        "reason": self.verdict.reason if self.verdict else None,
+                        "allowed_country": self.verdict.allowed_country if self.verdict else None,
+                        "countries": self.verdict.countries if self.verdict else {},
                         "targets": [[p.pid, p.start, p.executable] for p in self.targets],
                         "escalated": self.escalated,
                         "helpers": sorted(self.helpers),
@@ -253,6 +258,20 @@ class Quarantine:
         if not (frozen or targets):
             self._clear()
             return
+        # Older pause records contain only process identities and timing.
+        countries = saved.get("countries")
+        target = saved.get("allowed_country")
+        reason = saved.get("reason")
+        self.verdict = Verdict(
+            False,
+            reason if isinstance(reason, str) else "unresolved pause before monitor restart",
+            {
+                family: countries[str(family)]
+                for family in (4, 6)
+                if isinstance(countries, dict) and isinstance(countries.get(str(family)), str)
+            },
+            target if isinstance(target, str) else None,
+        )
         since = saved.get("since")
         elapsed = (
             max(0, time.time() - since)
