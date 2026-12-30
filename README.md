@@ -70,6 +70,8 @@ The guard checks the **public source IP** seen by each destination over IPv4 and
 | `api.anthropic.com/cdn-cgi/trace` | Client IP and country seen by the API edge | Required | Required |
 | `ifconfig.io/all.json` | Client IP and country seen by an unrelated site | Required | Skipped |
 
+Run `claude-geo-guard set-split-tunnel on` to skip ifconfig.io or `claude-geo-guard set-split-tunnel off` to restore it. Both Claude destinations remain checked. The change applies on the next check without reinstalling or restarting. Verify the destinations with `claude-geo-guard check`.
+
 For a GB policy, both Claude destinations must report GB even in split-tunnel mode. They may see different UK IPs. If you configure an IP allowlist, **each** observed IP must be on it. A probe that reports another country, or fails for any reason other than a timeout or unreachable network, blocks the checkpoint. If one Claude destination verifies the country and the others only time out, the check passes. If nothing can be verified, running Claude keeps working and new launches wait. Run `claude-geo-guard check` to see the observations by destination and address family.
 
 ```mermaid

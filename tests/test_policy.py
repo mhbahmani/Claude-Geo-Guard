@@ -119,6 +119,23 @@ def test_invalid_changes_leave_policy_and_hooks_intact(environment, monkeypatch)
     assert paths.settings.read_bytes() == hooks
 
 
+def test_set_split_tunnel_without_reinstall(isolated, capsys, monkeypatch):
+    atomic_write(isolated.manifest, json_bytes({"schema": 2}))
+    saved = dict(config.DEFAULTS, allowed_country="DE", interval=30)
+    atomic_write(isolated.guard_config, json_bytes(saved))
+    monkeypatch.setattr(checker, "query", lambda *_: checker.Egress("DE", "1.1.1.1"))
+    for mode in ("on", "on", "off"):
+        assert main(["set-split-tunnel", mode]) == 0
+        enabled = mode == "on"
+        assert json.loads(capsys.readouterr().out)["split_tunnel"] is enabled
+        assert config.load(isolated) == dict(saved, split_tunnel=enabled)
+        verdict = checker.check(routes=lambda: NetworkState((4,), "same"), environ={})
+        assert verdict.allowed
+        assert set(verdict.observations) == set(checker.TRACE_HOSTS) | (
+            set() if enabled else {"ifconfig.io"}
+        )
+
+
 def test_set_country_requires_installation(isolated):
     with pytest.raises(ValueError, match="install the guard first"):
         installer.set_country(isolated, "DE")

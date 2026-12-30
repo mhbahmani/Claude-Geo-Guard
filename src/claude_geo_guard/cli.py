@@ -43,6 +43,7 @@ Manage
   enable / disable  Turn protection on or off
   set-country CODE  Change the allowed country
   set-timezone ZONE Set the timezone for new Claude sessions
+  set-split-tunnel on|off  Skip or restore the ifconfig.io check
   install           Install, update, or repair Claude Geo Guard
   uninstall         Remove the installation
 
@@ -147,6 +148,10 @@ def parser():
     )
     country = sub.add_parser("set-country", help="change the installed allowed country")
     country.add_argument("country", metavar="CODE")
+    split = sub.add_parser(
+        "set-split-tunnel", description="Skip ifconfig.io with on, or restore it with off."
+    )
+    split.add_argument("mode", choices=("on", "off"))
     install.add_argument(
         "--timezone",
         metavar="ZONE",
@@ -354,6 +359,8 @@ def main(argv=None):
             print("Claude Geo Guard is enabled." if enabled else config.DISABLED_MESSAGE)
         elif args.command == "set-country":
             print(json.dumps(installer.set_country(paths, args.country), indent=2))
+        elif args.command == "set-split-tunnel":
+            print(json.dumps(installer.set_split_tunnel(paths, args.mode == "on"), indent=2))
         elif args.command == "set-timezone":
             print(json.dumps(installer.set_timezone(paths, args.timezone), indent=2))
         elif args.command == "uninstall":

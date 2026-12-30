@@ -670,6 +670,16 @@ def set_country(paths, country):
     }
 
 
+def set_split_tunnel(paths, enabled):
+    _update_setting(paths, "split_tunnel", enabled)
+    return {
+        "split_tunnel": enabled,
+        "message": "The next check will skip ifconfig.io."
+        if enabled
+        else "The next check will include ifconfig.io.",
+    }
+
+
 def set_timezone(paths, timezone):
     timezone = normalize_timezone(timezone)
     _update_setting(paths, "timezone", timezone)
