@@ -116,27 +116,39 @@ def test_native_cli_only_prerequisites():
 @pytest.mark.parametrize(
     "case", ["allowed", "denied", "inactive", "changed", "stopped", "disabled"]
 )
-def test_guarded_launch(isolated, monkeypatch, case):
+def test_guarded_launch(monkeypatch, case):
+    from claude_geo_guard.config import DEFAULTS
     from claude_geo_guard.platforms.macos import application
-    from claude_geo_guard.checker import Verdict
     from claude_geo_guard.storage import atomic_write, json_bytes
 
-    from claude_geo_guard.config import DEFAULTS
-
+    monkeypatch.setattr(sys, "platform", "darwin")
+    paths = Paths.current()
     atomic_write(
-        isolated.guard_config,
+        paths.guard_config,
         json_bytes(dict(DEFAULTS, enabled=case != "disabled", timezone="Europe/London")),
     )
-    record = {"path": str(isolated.home / "Claude Test.app")}
-    atomic_write(isolated.manifest, json_bytes({"mac_app": record}))
+    record = {"path": str(paths.home / "Claude Test.app")}
+    atomic_write(paths.manifest, json_bytes({"mac_app": record}))
     monkeypatch.setattr(
         application.service, "healthy", Mock(side_effect=[case != "inactive", case != "stopped"])
     )
-    monkeypatch.setattr(
-        application,
-        "check",
-        lambda: Verdict(case != "denied", "policy", {4: "GB"}, "GB", {4: "1.1.1.1"}),
+    verdict = (
+        Verdict(
+            False,
+            "egress outside configured country GB",
+            {4: "NL"},
+            "GB",
+            {4: "192.0.2.1"},
+            observations={
+                "api.anthropic.com": {4: {"country": "GB", "ip": "192.0.2.2"}},
+                "claude.ai": {4: {"country": "GB", "ip": "192.0.2.2"}},
+                "ifconfig.io": {4: {"country": "NL", "ip": "192.0.2.1"}},
+            },
+        )
+        if case == "denied"
+        else Verdict(True, "policy", {4: "GB"}, "GB", {4: "1.1.1.1"})
     )
+    monkeypatch.setattr(application, "check", lambda: verdict)
     monkeypatch.setattr(application, "identify", lambda _: {} if case == "changed" else record)
     monkeypatch.setattr(application.dialogs, "progress_command", lambda _: None)
     launch = Mock()
@@ -145,14 +157,14 @@ def test_guarded_launch(isolated, monkeypatch, case):
     if case == "disabled":
         warning = Mock()
         monkeypatch.setattr(application.dialogs, "present", warning)
-        application.launch(isolated, [])
+        application.launch(paths, [])
         assert "claude-geo-guard enable" in warning.call_args.args[1]
         application.service.healthy.assert_not_called()
         launch.assert_called_once_with(
             ["/usr/bin/open", "-a", record["path"]], check=True, timeout=15
         )
     elif case == "allowed":
-        application.launch(isolated, [])
+        application.launch(paths, [])
         assert (
             "Timezone for new launches: Europe/London"
             in application.dialogs.notify.call_args.args[0]
@@ -164,9 +176,25 @@ def test_guarded_launch(isolated, monkeypatch, case):
             "-a",
             record["path"],
         ]
+    elif case == "denied":
+        from claude_geo_guard import cli
+
+        present = Mock(return_value=True)
+        monkeypatch.setattr(dialogs, "present", present)
+        assert cli.main(["desktop"]) == 2
+        launch.assert_not_called()
+        present.assert_called_once()
+        message = present.call_args.args[1]
+        assert "Claude Desktop launch blocked" in message
+        assert "Allowed country: GB" in message
+        assert "ifconfig.io IPv4: NL · 192.0.2.1" in message
+        assert "api.anthropic.com" not in message
+        assert "Use a connection in the allowed country" in message
+        assert "could not complete" not in message
+        assert "Technical details" not in message
     else:
         with pytest.raises(ValueError):
-            application.launch(isolated, [])
+            application.launch(paths, [])
         launch.assert_not_called()
 
 
