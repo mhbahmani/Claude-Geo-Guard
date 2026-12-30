@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.17.1
+
+- The monitor discards an in-progress check when the country, IP allowlist or split-tunnel setting changes and retries once with the new settings. The discarded result cannot pause or close Claude.
+- A route inspection timeout keeps running sessions open unless a probe confirmed a mismatch. New launches still require verification.
+- Linux routing changes trigger a check without pausing Claude. An existing policy pause stays in place until a check passes.
+- When a provider times out and another reports a country or IP mismatch, macOS alerts identify the destination that reported the mismatch.
+
 ## 0.17.0
 
 - Run `claude-geo-guard set-split-tunnel on` to skip ifconfig.io without reinstalling. The guard still checks claude.ai and api.anthropic.com. Use `claude-geo-guard set-split-tunnel off` to restore the extra check. Run `claude-geo-guard check` to see the results by destination.
