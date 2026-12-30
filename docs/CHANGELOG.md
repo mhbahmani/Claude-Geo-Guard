@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.17.0
+
+- Run `claude-geo-guard set-split-tunnel on` to skip ifconfig.io without reinstalling. The guard still checks claude.ai and api.anthropic.com. Use `claude-geo-guard set-split-tunnel off` to restore the extra check. Run `claude-geo-guard check` to see the results by destination.
+- macOS alerts now identify which destination reported a country or public IP outside your policy and explain why Claude Desktop stayed closed.
+
 ## 0.16.0
 
 - The default timezone setting, `inherit`, now follows the guard’s allowed country for new Claude sessions. Existing installations with `timezone: null` also pick up this change. For countries with several timezones, the guard uses the first entry in system tzdata. Set an explicit IANA timezone to choose another region.
