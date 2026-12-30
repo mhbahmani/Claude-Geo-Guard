@@ -51,7 +51,9 @@ def test_terminal_after_cli(shell, action, expected, tmp_path):
     # stty runs in the surviving shell after it has reclaimed the foreground.
     script = (
         f"set -m\nbefore=$(stty -g)\n{command}\nresult=$?\n"
-        'test "$before" = "$(stty -g)" && echo TTY_OK\necho RESULT=$result\n'
+        "after=$(stty -g)\n"
+        'test "$before" = "$after" && echo TTY_OK || echo "before=$before after=$after"\n'
+        "echo RESULT=$result\n"
     )
     flags = {"bash": ["--norc"], "zsh": ["-f"], "dash": []}[shell]
     env = dict(os.environ, ENV="", HOME=str(tmp_path), ZDOTDIR=str(tmp_path))

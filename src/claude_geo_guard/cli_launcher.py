@@ -305,7 +305,10 @@ def run_cli(binary, args, environment):
                 try:
                     if os.tcgetpgrp(fd) == os.getpgrp():
                         tty.write(MOUSE_OFF)
-                        termios.tcsetattr(fd, termios.TCSANOW, settings)
+                        # Darwin marks pending raw input for replay when switching
+                        # to canonical mode. Discard it before returning to the shell.
+                        when = termios.TCSAFLUSH if sys.platform == "darwin" else termios.TCSANOW
+                        termios.tcsetattr(fd, when, settings)
                 except (OSError, termios.error):
                     pass  # The user may have closed the terminal.
         finally:
