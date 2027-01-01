@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.2
+
+- On Linux, the monitor now turns off mouse reporting before forcibly closing a monitored foreground CLI, including one started through a custom launcher. This keeps mouse movements from typing escape sequences at the shell prompt. No shell configuration is needed.
+
 ## 0.18.1
 
 - On macOS, the guard now clears unread terminal input when restoring a foreground CLI session after a forced kill. This keeps pending mouse reports and keystrokes from reaching the shell. Normal exits and interrupts are unchanged.
