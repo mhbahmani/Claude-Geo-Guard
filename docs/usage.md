@@ -233,6 +233,8 @@ Disabling protection or stopping the monitor resumes a paused Claude. If the mon
 
 When the monitor starts closing Claude after a failed check, it requests an error window immediately. On Linux it also sends a critical desktop notification so you can see the reason if another window has focus. Its **Show details** view includes the failure reason and the command for reading the journal. The dialog runs in a separate worker: leaving it open does not pause checks or termination. Only one runtime window is shown at a time; additional incidents still appear in the journal. Closing the window never relaunches Claude. Stopping the monitor also closes its dialog helper. If the service cannot display the window, it records the failure in the journal.
 
+On Linux, before forcibly closing a monitored foreground job, the guard tries to turn off mouse reporting on its interactive pseudo-terminal. This also covers monitored jobs started through a custom launcher. It requires no shell configuration. A standalone CLI launched outside the wrapper and outside the monitored process tree has no guard process to restore its terminal.
+
 To inspect closures or watch new checks:
 
 ```sh

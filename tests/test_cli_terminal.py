@@ -9,6 +9,7 @@ import shutil
 import signal
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -98,3 +99,66 @@ def test_terminal_after_cli(shell, action, expected, tmp_path):
         if not reaped:
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux monitor uses procfs and pidfds")
+@pytest.mark.parametrize(
+    "mode", ["foreground", "background", "canonical", "redirected", "stale", "blocked"]
+)
+def test_monitor_closes_unwrapped_cli(mode, monkeypatch):
+    from claude_geo_guard.platforms.linux import processes
+
+    # A disposable session leader acts as the shell and survives the monitor's halt.
+    # Limit discovery to the fake CLI even if pytest itself runs inside a scope.
+    monkeypatch.setattr(processes.containment, "scope", lambda pid, *args: None)
+    monkeypatch.setattr(processes, "scan", lambda binaries, previous: previous)
+    leader, master = pty.fork()
+    if leader == 0:
+        import tty
+
+        signal.alarm(10)
+        child = os.fork()
+        if child == 0:
+            signal.alarm(8)
+            if mode != "canonical":
+                tty.setraw(0)
+            if mode == "background":
+                os.setpgrp()
+            if mode == "redirected":
+                os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+            os.write(1, f"\x1b[?1003h\x1b[?1006hREADY {os.getpid()}\n".encode())
+            signal.pause()
+            os._exit(1)
+        _, status = os.waitpid(child, 0)
+        os._exit(0 if os.waitstatus_to_exitcode(status) == -signal.SIGKILL else 1)
+
+    try:
+        assert select.select([master], [], [], 3)[0]
+        ready = os.read(master, 4096)
+        target = processes.inspect(int(ready.split(b"READY ")[1]))
+        assert target.parent == leader
+        if mode == "stale":
+            processes._reset_mouse(replace(target, start=target.start + 1))
+            assert not select.select([master], [], [], 0)[0]
+        if mode == "blocked":
+
+            def blocked_write(fd, data):
+                raise BlockingIOError
+
+            monkeypatch.setattr(os, "write", blocked_write)
+        assert processes.halt([target]) == []
+        _, status = os.waitpid(leader, 0)
+        leader = None
+        assert os.waitstatus_to_exitcode(status) == 0
+        try:
+            output = os.read(master, 4096)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            output = b""
+        for code in (1003, 1006):
+            assert (f"\x1b[?{code}l".encode() in output) == (mode in {"foreground", "stale"})
+    finally:
+        os.close(master)
+        if leader is not None:
+            os.waitpid(leader, 0)

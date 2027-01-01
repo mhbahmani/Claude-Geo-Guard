@@ -12,6 +12,7 @@ from . import config, settings_manager
 from .checker import check
 from .storage import read
 from .launch_progress import terminal_progress
+from .terminal import MOUSE_OFF
 from .timezone import launch_environment, launch_timezone_label
 
 MIN_VERSION = (2, 1, 295)
@@ -245,12 +246,6 @@ def hook_coverage(paths, args, environ=None):
             values.get("disableAllHooks") is True or values.get("allowManagedHooksOnly") is True
         ):
             raise ValueError(f"managed settings in {path} turn off user hooks, including the guard")
-
-
-# Mouse tracking is a terminal emulator mode, separate from the kernel's tty settings.
-MOUSE_OFF = b"".join(
-    f"\x1b[?{mode}l".encode() for mode in (9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016)
-)
 
 
 def run_cli(binary, args, environment):

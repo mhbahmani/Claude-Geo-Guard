@@ -3,10 +3,12 @@
 import ipaddress
 import os
 import signal
+import termios
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ...terminal import MOUSE_OFF
 from . import containment
 
 
@@ -186,6 +188,42 @@ def _alive(process):
     return current is not None and current.start == process.start
 
 
+def _reset_mouse(process):
+    """Cover direct CLI launches before SIGSTOP hands the terminal back to the shell."""
+    if not process.tty:
+        return
+    directory = Path("/proc") / str(process.pid)
+    try:
+        # Only open a local PTY slave, never an arbitrary path supplied by a child.
+        stdin = directory / "fd/0"
+        path = Path(os.readlink(stdin))
+        if path.parent != Path("/dev/pts") or not path.name.isdecimal():
+            return
+        flags = os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_NOFOLLOW
+        fd = os.open(path, flags)
+        try:
+            device = os.fstat(fd)
+            if device.st_uid != os.getuid() or device.st_rdev != process.tty:
+                return
+            if not os.path.samestat(device, stdin.stat()):
+                return
+            if termios.tcgetattr(fd)[3] & termios.ICANON:
+                return
+            # tcgetpgrp requires the caller's own controlling terminal. Read the
+            # target's group and foreground group together with its start time.
+            fields = (directory / "stat").read_text().rsplit(")", 1)[1].split()
+            if (
+                int(fields[19]) == process.start
+                and int(fields[4]) == process.tty
+                and fields[2] == fields[5]
+            ):
+                os.write(fd, MOUSE_OFF)
+        finally:
+            os.close(fd)
+    except (OSError, termios.error, IndexError, ValueError):
+        pass  # A closed or inaccessible terminal must never prevent containment.
+
+
 def halt(processes, timeout=2.0):
     """Stop everything before killing it, so nothing more is sent and no child is spawned
     in response to SIGTERM. Returns the processes still alive after the timeout."""
@@ -200,6 +238,7 @@ def halt(processes, timeout=2.0):
         if not fresh:
             break
         for process in fresh:
+            _reset_mouse(process)
             send(process, signal.SIGSTOP)
             stopped[process.pid, process.start] = process
         pending = scan(frozenset(), list(stopped.values()))
@@ -228,4 +267,5 @@ def terminate(processes, grace=5, stop=None):
         if stop is None:
             time.sleep(0.1)
     for process in remaining:
+        _reset_mouse(process)
         send(process, signal.SIGKILL)
